@@ -1,0 +1,430 @@
+"""Pretraining loop for the GPT model in models/gpt.py: next-token prediction over the
+project's own rules + card corpus. No hosted LLM, no labeled examples needed - this is
+self-supervised language modeling, the same objective (and much of the same code) that
+scales up to GPT-2/3/4-style systems; the differences at scale are almost entirely more data,
+a bigger model, and more GPUs, not a different algorithm.
+
+This file is the project's second deliberately over-commented module (see models/gpt.py for
+the first) - every PyTorch/CUDA mechanic below (device placement, mixed precision via
+autocast + GradScaler, gradient accumulation, gradient clipping, the manual LR schedule, the
+decay/no-decay optimizer parameter split, pinned-memory transfers) is explained where it's
+used, not just named. This machine has no CUDA device (torch.cuda.is_available() is False
+here), so every CUDA-specific branch below is written and documented but has only actually
+been exercised on the CPU fallback path - worth knowing if something behaves unexpectedly the
+first time it runs on a real GPU.
+
+SFT (supervised fine-tuning on labeled game_state/deck_building examples, with the
+ignore_index=-100 prompt-masking GPT.forward() already supports) needs a labeled dataset that
+doesn't exist yet - see PLAN.md. This module only does pretraining.
+
+    python -m mtg_rag train --tier nano --steps 200 --source both
+"""
+import itertools
+import math
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+from elasticsearch import helpers
+
+from . import cardnames, registry
+from .config import CARDS_INDEX, RULES_INDEX, RUNS_DIR
+from .es import client
+from .models.gpt import GPT, GPTConfig
+from .models.sizing import PRESETS
+from .tokenizer import CharTokenizer
+
+# ---------- corpus: pulling raw text out of Elasticsearch ----------
+#
+# Retriever.search_rules/search_cards (retrieve.py) rank a *small* set of documents against one
+# query. A pretraining corpus wants the opposite: every document in the index, unranked,
+# unfiltered, concatenated into one long text. helpers.scan is Elasticsearch's cursor-based
+# "give me literally everything" API - unlike a normal search, it has no practical result-size
+# limit, paging through the whole index under the hood.
+
+
+def iter_rule_texts(es):
+    """Yields 'Title. Rule text' for every rule/glossary entry in the rules index."""
+    query = {"query": {"match_all": {}}}
+    for hit in helpers.scan(es, index=RULES_INDEX, query=query, source=["title", "text"]):
+        src = hit["_source"]
+        text = src.get("text", "")
+        if text:
+            yield f"{src.get('title', '')}. {text}".strip()
+
+
+def iter_card_texts(es):
+    """Yields 'Name. Type line. Oracle text. Rulings...' per card, with the card's own name
+    masked out of its own body text via cardnames.anonymize_self_references. Without that
+    masking, the easiest way to drive the loss down on a line like 'Sol Ring. Artifact. {T}:
+    Add {C}{C}.' would partly be memorizing which name precedes which ability text, rather than
+    learning anything that generalizes - the same shortcut-learning concern cardnames.py's
+    docstring raises for the (separate, not-yet-built) contrastive embedding model."""
+    fields = ["name", "type_line", "oracle_text", "rulings"]
+    query = {"query": {"match_all": {}}}
+    for hit in helpers.scan(es, index=CARDS_INDEX, query=query, source=fields):
+        src = hit["_source"]
+        name = src.get("name", "")
+        body = " ".join([src.get("type_line", ""), src.get("oracle_text", ""), *src.get("rulings", [])])
+        if name and body.strip():
+            yield f"{name}. {cardnames.anonymize_self_references(name, body)}"
+
+
+def build_corpus(source="both", es=None, sample_size=None):
+    """source: 'mtg-rules' | 'mtg-cards' | 'both' - the same three choices the frontend's
+    Training tab offers for sourceIndex, kept as plain strings (not an enum) so this function
+    and that dropdown can't drift out of sync on spelling.
+
+    sample_size caps how many documents feed the corpus (frontend's "Sample size" field).
+    itertools.chain keeps both source generators lazy, and islice cuts them off as soon as
+    sample_size documents have been yielded - for a small sample_size this stops helpers.scan
+    early instead of paging through an entire 30k-card index just to throw most of it away."""
+    es = es or client()
+    gens = []
+    if source in ("mtg-rules", "both"):
+        gens.append(iter_rule_texts(es))
+    if source in ("mtg-cards", "both"):
+        gens.append(iter_card_texts(es))
+    texts = itertools.chain(*gens)
+    if sample_size is not None:
+        texts = itertools.islice(texts, sample_size)
+    return "\n\n".join(texts)
+
+
+def _shared_tokenizer_path():
+    return RUNS_DIR / "tokenizer.json"
+
+
+def get_or_build_tokenizer(text):
+    """Tokenizers are shared across runs (registry.py's docstring: each run's tokenizer.json is
+    a *pointer* to this, not its own copy) rather than rebuilt per run, so that a checkpoint
+    from one pretraining run stays loadable alongside a checkpoint from a later run on the same
+    corpus - rebuilding fresh every time would risk assigning the same character a different id
+    between runs. If the corpus has since grown a character the saved tokenizer never saw
+    (e.g. a new Unicode symbol from newly-ingested cards), it's rebuilt instead of guessing."""
+    path = _shared_tokenizer_path()
+    if path.exists():
+        existing = CharTokenizer.load(path)
+        if set(text) <= set(existing.chars):
+            return existing
+    tok = CharTokenizer.from_text(text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tok.save(path)
+    return tok
+
+
+# ---------- device & precision ----------
+
+
+def pick_device(preference="auto"):
+    if preference == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(preference)
+
+
+def pick_dtype(device):
+    """Autocast (used below in both train() and evaluate()) runs chosen ops in a lower-
+    precision dtype for speed/memory while keeping numerically sensitive ops in float32
+    internally. On CUDA there are two real choices: float16 (half the bits of float32's
+    exponent *and* mantissa - narrow dynamic range, so small gradients can underflow to exactly
+    zero, which is what GradScaler below exists to prevent) and bfloat16 (float32's exponent
+    range, truncated mantissa - never underflows the same way, so it needs no scaler, at the
+    cost of needing a GPU new enough to run it at full speed). CPU autocast only supports
+    bfloat16 at all. This project defaults to bfloat16 whenever it's usable, for the
+    no-scaler-needed simplicity; GradScaler is still implemented in train() below and takes
+    over automatically if you pass dtype=torch.float16 explicitly on a CUDA device.
+    """
+    if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+        return torch.float16
+    return torch.bfloat16
+
+
+# ---------- batching ----------
+
+
+def get_batch(data, block_size, batch_size, device):
+    """data: a 1D LongTensor of token ids for one split (train or val), already resident wherever
+    it was created (CPU, built once up front - see run_pretrain below).
+
+    Randomly crops `batch_size` independent windows of length `block_size` out of `data`,
+    returning (x, y) where y is x shifted one position to the right: the actual next-token
+    targets. This is where "a batch" comes from in language-model training - there's no
+    pre-chopped list of examples to shuffle through an epoch at a time the way an image
+    classifier would have; every single training step instead samples a fresh set of random
+    crops from one long token stream, so the notion of "one epoch" barely applies here.
+    """
+    # torch.randint's high bound leaves room for both the block_size window and the one extra
+    # token (at i + block_size) that becomes the last position's target.
+    ix = torch.randint(len(data) - block_size - 1, (batch_size,))
+    # A Python list comprehension of batch_size separate (block_size,) slices, then torch.stack
+    # joins them along a new leading dimension - this *is* the batch dimension being created,
+    # turning "batch_size separate 1D tensors" into one (batch_size, block_size) 2D tensor.
+    x = torch.stack([data[i : i + block_size] for i in ix])
+    y = torch.stack([data[i + 1 : i + 1 + block_size] for i in ix])
+    if device.type == "cuda":
+        # .pin_memory() copies the tensor into page-locked host RAM, which the GPU's DMA engine
+        # can read directly without the OS being able to page it out mid-transfer; combined with
+        # non_blocking=True on .to(device), the host->device copy is issued asynchronously and
+        # this call returns immediately, letting the CPU start building the *next* batch while
+        # this one is still in flight over PCIe instead of blocking on the transfer. Neither
+        # call does anything useful without a real CUDA device, which is why it's gated here.
+        x = x.pin_memory().to(device, non_blocking=True)
+        y = y.pin_memory().to(device, non_blocking=True)
+    else:
+        x, y = x.to(device), y.to(device)
+    return x, y
+
+
+# ---------- optimizer & schedule ----------
+
+
+def configure_optimizer(model, weight_decay, lr, betas=(0.9, 0.95)):
+    """AdamW with the standard GPT-training parameter split: weight decay nudges every weight
+    toward zero each step as an L2-ish regularizer, which is the right pressure for the big 2D
+    weight matrices (nn.Linear/nn.Embedding) doing the actual computation - but applying the
+    same shrink-toward-zero pressure to 1D parameters (LayerNorm's weight/bias, and any bias
+    terms, all of which are 1D tensors) would fight their actual job, which is representing a
+    learned scale and shift, not a quantity that should trend toward zero.
+    """
+    decay, no_decay = [], []
+    for p in model.parameters():
+        if not p.requires_grad:  # true for every parameter here, but the standard guard to keep
+            continue  # if a frozen/non-trainable parameter is ever introduced later
+        (decay if p.dim() >= 2 else no_decay).append(p)
+    param_groups = [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    # The "fused" AdamW variant runs the whole parameter-update arithmetic as one CUDA kernel
+    # instead of one Python-dispatched kernel launch per parameter tensor - a pure GPU-side
+    # speed optimization (fewer kernel-launch overheads) with no effect on CPU and no effect on
+    # the actual math, so it's only requested when the model's parameters are actually on CUDA.
+    fused_ok = "fused" in torch.optim.AdamW.__init__.__code__.co_varnames
+    use_fused = fused_ok and next(model.parameters()).device.type == "cuda"
+    return torch.optim.AdamW(param_groups, lr=lr, betas=betas, fused=use_fused)
+
+
+def lr_at_step(step, *, max_lr, warmup_steps, max_steps, min_lr_ratio=0.1):
+    """Linear warmup, then cosine decay down to min_lr_ratio * max_lr - computed by hand here
+    rather than via torch.optim.lr_scheduler, so the actual shape of the schedule is visible as
+    plain arithmetic rather than hidden behind a scheduler object's .step() call. (In practice
+    torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=...) would wrap exactly this function for
+    the same effect, once the formula is trusted enough to stop wanting to see it spelled out -
+    that's the "show the mechanism once before reaching for the convenience API" CLAUDE.md asks
+    for.) Warmup exists because Adam's moment estimates are still noisy in the very first steps;
+    starting at full lr risks a large, badly-aimed step before those estimates stabilize.
+    """
+    if step < warmup_steps:
+        return max_lr * (step + 1) / warmup_steps
+    if step > max_steps:
+        return max_lr * min_lr_ratio
+    decay_ratio = (step - warmup_steps) / max(1, max_steps - warmup_steps)
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))  # eases from 1 down to 0 over the window
+    floor = max_lr * min_lr_ratio
+    return floor + coeff * (max_lr - floor)
+
+
+# ---------- eval ----------
+
+
+@torch.no_grad()
+def evaluate(model, data, cfg, eval_iters=20):
+    """model.eval() flips off Dropout for the duration (every nn.Module has a .training flag;
+    Dropout and BatchNorm are the layers whose forward() actually branches on it - see the note
+    on this in models/gpt.py's CausalSelfAttention). We want to measure the model's real,
+    un-regularized behavior here, not its training-time behavior. @torch.no_grad() skips
+    building the autograd graph entirely for everything in this function, since nothing here
+    ever calls .backward() - without it, every one of these eval_iters forward passes would
+    uselessly hold onto the activations backward() would need, for no benefit.
+    """
+    model.eval()
+    losses = torch.zeros(eval_iters)
+    for i in range(eval_iters):
+        x, y = get_batch(data, cfg.block_size, cfg.batch_size, cfg.device)
+        with torch.autocast(device_type=cfg.device.type, dtype=cfg.dtype):
+            _, loss = model(x, y)
+        losses[i] = loss.item()  # .item() pulls a single-element tensor out as a plain Python float
+    model.train()  # flip back before returning control to the training loop
+    return losses.mean().item()
+
+
+# ---------- the training loop ----------
+
+
+@dataclass
+class TrainConfig:
+    batch_size: int = 32
+    block_size: int = 256
+    max_steps: int = 200
+    grad_accum_steps: int = 1  # >1 simulates a larger batch than fits in memory at once
+    lr: float = 3e-4
+    min_lr_ratio: float = 0.1
+    warmup_steps: int = 20
+    weight_decay: float = 0.1
+    grad_clip: float = 1.0
+    eval_interval: int = 50
+    eval_iters: int = 20
+    device: torch.device = field(default_factory=lambda: pick_device("auto"))
+    dtype: torch.dtype = None  # resolved in __post_init__ if left as None
+
+    def __post_init__(self):
+        if self.dtype is None:
+            self.dtype = pick_dtype(self.device)
+
+
+def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_stop=None):
+    """run_id, if given, is a registry.py run id: step/loss metrics get appended to it live via
+    registry.append_metric as training progresses (so a UI could tail the run's metrics.jsonl
+    mid-training), independent of the final checkpoint save that happens after this returns.
+    Pass run_id=None to train without touching the filesystem at all - what the unit tests do.
+
+    should_stop, if given, is a zero-arg callable polled once per step (e.g. threading.Event.is_set,
+    when training runs on a background thread per request - see train_service.py); returning True
+    ends the loop early at a clean step boundary rather than mid-backward-pass. This is cooperative
+    cancellation, not a thread kill - the loop has to actually check in for it to take effect.
+    """
+    model.to(cfg.device)
+    opt = configure_optimizer(model, cfg.weight_decay, cfg.lr)
+    # GradScaler multiplies the loss up by a large factor before backward() so that gradients
+    # which would otherwise underflow to exactly zero in float16's narrow exponent range don't,
+    # then unscales them back down before the optimizer actually applies them; it also watches
+    # for inf/nan in the gradients (a sign the current scale factor is too aggressive for this
+    # step) and *skips* that optimizer step while shrinking the scale for next time, rather than
+    # applying a corrupted update to the weights. enabled=False (the bfloat16/CPU case here)
+    # makes every method below a documented no-op that passes its argument straight through -
+    # which is exactly why the loop can call scaler.scale/unscale_/step/update unconditionally
+    # regardless of dtype, with no separate code path needed for the "no scaler" case.
+    scaler = torch.amp.GradScaler(cfg.device.type, enabled=(cfg.dtype == torch.float16))
+
+    model.train()
+    t0 = time.time()
+    for step in range(cfg.max_steps):
+        if should_stop is not None and should_stop():
+            break
+        lr = lr_at_step(
+            step, max_lr=cfg.lr, warmup_steps=cfg.warmup_steps,
+            max_steps=cfg.max_steps, min_lr_ratio=cfg.min_lr_ratio,
+        )
+        for group in opt.param_groups:
+            group["lr"] = lr  # no scheduler object - each group's lr is overwritten in place
+
+        # set_to_none=True makes zero_grad() drop each parameter's old .grad tensor entirely
+        # (a fresh one gets allocated by the next backward()) rather than overwriting it with
+        # zeros in place - one fewer full-tensor write per parameter, per step, than the
+        # historical default of set_to_none=False.
+        opt.zero_grad(set_to_none=True)
+        accum_loss = 0.0
+        for _ in range(cfg.grad_accum_steps):
+            x, y = get_batch(train_data, cfg.block_size, cfg.batch_size, cfg.device)
+            with torch.autocast(device_type=cfg.device.type, dtype=cfg.dtype):
+                _, loss = model(x, y)
+                # backward() always *adds* onto whatever's already sitting in each parameter's
+                # .grad (that accumulation is literally the mechanism grad_accum_steps exploits,
+                # and exactly why zero_grad() above only runs once per outer step, not once per
+                # micro-step) - so dividing the loss by grad_accum_steps here, before backward(),
+                # is what makes N accumulated micro-batch gradients sum to the same thing one
+                # single backward() over a batch N times as large would have produced. Skip this
+                # division and the effective gradient (and therefore the effective lr) would
+                # silently be grad_accum_steps times too large.
+                loss = loss / cfg.grad_accum_steps
+            # scaler.scale(x) multiplies by the current scale factor (identity when disabled);
+            # .backward() populates every parameter's .grad via autograd as usual either way.
+            scaler.scale(loss).backward()
+            accum_loss += loss.item()
+
+        # Gradients are still in "scaled" units at this point; unscale_ divides them back down
+        # in place before clipping, since the clip threshold is meant to apply to the true
+        # gradient magnitude, not an arbitrarily inflated one.
+        scaler.unscale_(opt)
+        # clip_grad_norm_ computes one combined L2 norm across *every* parameter's gradient
+        # (treating the whole model as one long flattened vector of gradients) and, only if that
+        # norm exceeds grad_clip, rescales every gradient proportionally so the combined norm
+        # becomes exactly grad_clip. A cheap guard against the occasional unlucky batch producing
+        # an outsized gradient that would otherwise take an overly large, destabilizing step.
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        scaler.step(opt)  # calls opt.step() unless this round's gradients were inf/nan
+        scaler.update()  # adjusts the scale factor up/down for next iteration
+
+        if run_id and step % log_every == 0:
+            registry.append_metric(
+                run_id, {"step": step, "loss": accum_loss, "lr": lr, "elapsed_s": time.time() - t0}
+            )
+
+        is_last = step == cfg.max_steps - 1
+        if (step + 1) % cfg.eval_interval == 0 or is_last:
+            val_loss = evaluate(model, val_data, cfg, eval_iters=cfg.eval_iters)
+            if run_id:
+                registry.append_metric(run_id, {"step": step, "val_loss": val_loss})
+
+    return model
+
+
+# ---------- orchestration: corpus -> tokens -> model -> registry ----------
+
+
+def run_pretrain(
+    tier="nano", source="both", max_steps=200, device="auto", purpose=None,
+    sample_size=None, val_split=0.1, run_id=None, should_stop=None,
+):
+    """End to end: pull the corpus from Elasticsearch, tokenize it, build a model at the given
+    sizing.py preset, train it, and save a run to the registry. Returns the run_id.
+
+    run_id can be supplied by the caller (train_service.py does this) so a status endpoint can
+    find the run's directory - with its "running" meta.json and growing metrics.jsonl - before
+    this function ever returns; otherwise one is minted here and the run is only visible once
+    finished. The initial registry.save_run below happens before the (potentially slow) corpus
+    pull and training loop specifically so that early visibility holds true.
+    """
+    run_id = run_id or registry.new_run_id("gen-pretrain")
+    meta = {
+        "kind": "gen-pretrain", "purpose": purpose, "status": "running",
+        "tier": tier, "source": source, "device": device,
+    }
+    registry.save_run(run_id, meta=meta)
+
+    try:
+        text = build_corpus(source=source, sample_size=sample_size)
+        if len(text) < 1000:
+            raise RuntimeError(
+                f"corpus from source={source!r} is only {len(text)} chars - is Elasticsearch "
+                "ingested? See README's ingest commands."
+            )
+
+        tokenizer = get_or_build_tokenizer(text)
+        ids = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+        split = int((1 - val_split) * len(ids))
+        train_ids, val_ids = ids[:split], ids[split:]
+
+        arch_kwargs = dict(PRESETS[tier])
+        arch_kwargs["vocab_size"] = tokenizer.vocab_size  # the real corpus vocab, not the preset's placeholder
+        gcfg = GPTConfig(**arch_kwargs)
+        model = GPT(gcfg)
+
+        cfg = TrainConfig(block_size=gcfg.block_size, max_steps=max_steps, device=pick_device(device))
+        train(model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop)
+        final_status = "stopped" if (should_stop and should_stop()) else "completed"
+
+        # torch.save pickles the model's state_dict (an OrderedDict of {parameter_name: tensor}) -
+        # weights only, not the Python class/code, which is why loading it back later needs a
+        # GPTConfig matching this run's arch.json to first construct an identical GPT, then
+        # model.load_state_dict(torch.load(...)) to pour these tensors into it.
+        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+            tmp_path = Path(f.name)
+        torch.save(model.state_dict(), tmp_path)
+        try:
+            registry.save_run(
+                run_id,
+                meta={**meta, "status": final_status, "device": str(cfg.device)},
+                arch=vars(gcfg),
+                train={"max_steps": max_steps, "lr": cfg.lr, "batch_size": cfg.batch_size, "val_split": val_split},
+                tokenizer_ref={"path": str(_shared_tokenizer_path()), "vocab_size": tokenizer.vocab_size},
+                checkpoint_path=tmp_path,
+            )
+        finally:
+            tmp_path.unlink()
+    except Exception as exc:
+        registry.save_run(run_id, meta={**meta, "status": "error", "error": str(exc)})
+        raise
+    return run_id

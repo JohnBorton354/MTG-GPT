@@ -1,0 +1,6 @@
+elasticsearch>=8.15,<9
+sentence-transformers>=3.0
+requests>=2.31
+pytest>=8
+fastapi>=0.115
+uvicorn[standard]>=0.32

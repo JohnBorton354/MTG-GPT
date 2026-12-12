@@ -1,0 +1,203 @@
+"""Unified CLI: python -m mtg_rag <data|train|use> ...
+
+    python -m mtg_rag data pull rules --file "data/MagicCompRules.txt" --recreate
+    python -m mtg_rag data pull cards --recreate
+    python -m mtg_rag data view --lookup "Narset"
+    python -m mtg_rag data view --show-masking "Kozilek, Butcher of Truth"
+    python -m mtg_rag train --tier nano --steps 200 --source both   # pretrain a GPT (SFT not built yet)
+    python -m mtg_rag train --tier nano --dry-run                   # param-count preview, no training
+    python -m mtg_rag use "what does trample do"            # retrieval, + a trained model once one exists
+    python -m mtg_rag                                       # interactive numbered menu
+
+With no subcommand, shows a numbered menu over the exact same cmd_*()/run() functions the
+subparsers call, so there is one code path per action, not two.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+from . import ask, ingest_cards, ingest_rules, registry, train
+from .dataview import show_lookup, show_masking
+from .models.sizing import PRESETS, describe
+from .retrieve import Retriever
+
+if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8")  # card text has minus signs, em dashes, accents, etc.
+
+
+def cmd_data_view(args):
+    r = Retriever()
+    if args.lookup:
+        show_lookup(r, args.lookup)
+    if args.show_masking:
+        show_masking(r, args.show_masking)
+    if not args.lookup and not args.show_masking:
+        print('Pass --lookup "<card name>" or --show-masking "<card name>".')
+
+
+def cmd_train(args):
+    """Pretraining only (next-token prediction over the ES corpus) - see train.py's module
+    docstring for why SFT (purpose-specific fine-tuning on game_state/deck_building examples)
+    isn't wired here yet: it needs a labeled dataset that doesn't exist in this repo."""
+    if args.dry_run:
+        params, cfg = describe(args.tier)
+        print(f"tier={args.tier}: ~{params:,} params (pre-vocab-finalization estimate)\n  {cfg}")
+        return
+    print(f"Pretraining tier={args.tier} source={args.source} steps={args.steps} device={args.device} ...")
+    run_id = train.run_pretrain(
+        tier=args.tier, source=args.source, max_steps=args.steps, device=args.device, purpose=args.purpose,
+    )
+    run = registry.load_run(run_id)
+    print(f"{run_id}: {run['meta']['status']} -> {registry.run_dir(run_id)}")
+
+
+def cmd_use(args):
+    deck_text = Path(args.deck).read_text(encoding="utf-8") if args.deck else None
+    r = Retriever()
+    kw = dict(deck_text=deck_text, fmt=args.format)
+    if args.question:
+        ask.answer(r, " ".join(args.question), **kw)
+        return
+    print("MTG rules assistant. No hosted LLM: answers come from retrieval, plus a trained "
+          "local model once one exists for this purpose. Tag cards as [[Name]], Ctrl-D to quit.")
+    while True:
+        try:
+            q = input("\n> ").strip()
+        except EOFError:
+            break
+        if q:
+            ask.answer(r, q, **kw)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="python -m mtg_rag")
+    sub = ap.add_subparsers(dest="command")
+
+    data = sub.add_parser("data", help="pull or view the Elasticsearch indices")
+    data_sub = data.add_subparsers(dest="data_command")
+
+    pull = data_sub.add_parser("pull", help="ingest rules or cards into Elasticsearch")
+    pull_sub = pull.add_subparsers(dest="source", required=True)
+    rules_p = pull_sub.add_parser("rules")
+    rules_p.add_argument("--file", required=True, help="Comprehensive Rules .txt from magic.wizards.com/en/rules")
+    rules_p.add_argument("--recreate", action="store_true", help="drop and rebuild the index")
+    cards_p = pull_sub.add_parser("cards")
+    cards_p.add_argument("--recreate", action="store_true")
+    cards_p.add_argument("--refresh", action="store_true", help="re-download bulk files")
+    cards_p.add_argument("--no-vectors", action="store_true", help="keyword search only (much faster)")
+
+    view = data_sub.add_parser("view", help="inspect card name lookup + self-reference masking")
+    view.add_argument("--lookup", help="resolve a card name to its unique ID, showing which tier matched")
+    view.add_argument("--show-masking", help="show a card's oracle text before/after self-reference masking")
+
+    train_p = sub.add_parser("train", help="pretrain a GPT model on the ES corpus (SFT not built yet)")
+    train_p.add_argument("--tier", default="nano", choices=list(PRESETS), help="architecture preset")
+    train_p.add_argument("--steps", type=int, default=200, help="max training steps")
+    train_p.add_argument("--source", default="both", choices=["mtg-rules", "mtg-cards", "both"])
+    train_p.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
+    train_p.add_argument("--purpose", default=None, choices=["game_state", "deck_building"])
+    train_p.add_argument("--dry-run", action="store_true", help="print the param-count estimate, don't train")
+
+    use = sub.add_parser("use", help="answer a question via retrieval + (once trained) a local model")
+    use.add_argument("question", nargs="*")
+    use.add_argument("--deck", help="path to a decklist .txt")
+    use.add_argument("--format", help=f"defaults to {ask.DEFAULT_FORMAT} (the only format supported for now)")
+
+    return ap
+
+
+def run(args):
+    if args.command == "data":
+        if args.data_command == "pull":
+            (ingest_rules if args.source == "rules" else ingest_cards).run(args)
+        elif args.data_command == "view":
+            cmd_data_view(args)
+        else:
+            print("Pass a data subcommand: pull or view.")
+    elif args.command == "train":
+        cmd_train(args)
+    elif args.command == "use":
+        cmd_use(args)
+    else:
+        interactive_menu()
+
+
+def _ask(prompt, default=""):
+    val = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    return val or default
+
+
+def _yes(prompt, default="n"):
+    return _ask(prompt, default).lower().startswith("y")
+
+
+def menu_data_pull_rules():
+    file = _ask("Rules .txt path", "data/MagicCompRules.txt")
+    recreate = _yes("Recreate index? (y/N)")
+    ingest_rules.run(argparse.Namespace(file=file, recreate=recreate))
+
+
+def menu_data_pull_cards():
+    recreate = _yes("Recreate index? (y/N)")
+    refresh = _yes("Re-download bulk files? (y/N)")
+    no_vectors = _yes("Skip embeddings - keyword-only, fast? (y/N)")
+    ingest_cards.run(argparse.Namespace(recreate=recreate, refresh=refresh, no_vectors=no_vectors))
+
+
+def menu_data_view():
+    lookup = _ask("Card name to look up (blank to skip)")
+    masking = _ask("Card name to show self-reference masking for (blank to skip)")
+    cmd_data_view(argparse.Namespace(lookup=lookup or None, show_masking=masking or None))
+
+
+def menu_train():
+    tier = _ask("Tier (nano/small/medium/large)", "nano")
+    if _yes("Dry run only (param-count estimate, no training)? (y/N)"):
+        cmd_train(argparse.Namespace(tier=tier, dry_run=True))
+        return
+    steps = int(_ask("Max steps", "200"))
+    source = _ask("Source (mtg-rules/mtg-cards/both)", "both")
+    purpose = _ask("Purpose (game_state/deck_building, blank to leave unset)")
+    cmd_train(argparse.Namespace(
+        tier=tier, steps=steps, source=source, device="auto", purpose=purpose or None, dry_run=False,
+    ))
+
+
+def menu_use():
+    q = _ask("Question (blank for interactive loop)")
+    fmt = _ask(f"Format (blank for default: {ask.DEFAULT_FORMAT})")
+    cmd_use(argparse.Namespace(question=[q] if q else [], deck=None, format=fmt or None))
+
+
+MENU = [
+    ("data pull rules", menu_data_pull_rules),
+    ("data pull cards", menu_data_pull_cards),
+    ("data view (lookup / self-reference masking)", menu_data_view),
+    ("train (pretrain a GPT)", menu_train),
+    ("use (ask a question)", menu_use),
+]
+
+
+def interactive_menu():
+    while True:
+        print("\nMTG-GPT - pick a mode:")
+        for i, (label, _) in enumerate(MENU, 1):
+            print(f"  {i}) {label}")
+        print("  0) quit")
+        choice = input("> ").strip()
+        if choice in ("0", ""):
+            return
+        try:
+            _, fn = MENU[int(choice) - 1]
+        except (ValueError, IndexError):
+            print("Not a valid choice.")
+            continue
+        fn()
+
+
+def main():
+    run(build_parser().parse_args())
+
+
+if __name__ == "__main__":
+    main()

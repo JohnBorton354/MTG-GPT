@@ -56,18 +56,32 @@ export function searchRules(q: string): Promise<RuleSearchResult> {
 }
 
 export interface TrainStartConfig {
-  tier: string;
+  layers: Record<string, unknown>[]; // backend layer-spec dicts - see models/gpt.py's GPTConfig docstring
+  n_embd: number;
+  block_size: number;
   source: "mtg-rules" | "mtg-cards" | "both";
   sample_size: number;
   batch_size: number;
   val_split: number;
   epochs: number;
   purpose?: string | null;
+  tier?: string | null; // display label only (e.g. "nano") - never a structural lookup backend-side
+  // Advanced, optional overrides for the backend's TrainConfig defaults - omitted means "use
+  // the backend's own default."
+  lr?: number;
+  warmup_steps?: number;
+  weight_decay?: number;
+  grad_clip?: number;
 }
 
 export interface TrainStatus {
   status: "running" | "completed" | "stopped" | "error" | string;
-  points: { step: number; loss: number; valLoss: number | null }[];
+  points: {
+    step: number; loss: number; valLoss: number | null;
+    lr?: number; gradNorm?: number; tokensPerSec?: number;
+  }[];
+  samples: { step: number; text: string }[];
+  layer_stats?: number[] | null;
   error?: string | null;
 }
 

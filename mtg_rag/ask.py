@@ -11,7 +11,7 @@ then, those purposes just report that no trained model exists yet (see route.py/
 import argparse
 from pathlib import Path
 
-from . import registry, route
+from . import hints, registry, route
 from .deck import check_deck, parse_decklist
 from .retrieve import Retriever
 
@@ -45,7 +45,33 @@ def build_context(result, deck_report=None):
     return "\n\n".join(parts)
 
 
+def resolve_card_mentions(retriever, question, ask_fn=input):
+    """For every [[Card Name]] mention in the question, check whether that name is ambiguous
+    (matches more than one card - e.g. several different planeswalkers all 'called' Narset).
+    If so, print the candidates right here in the chat and use ask_fn to get the user's choice,
+    then rewrite the mention to that card's exact full name before retrieval ever runs.
+    Unambiguous mentions (the common case) pass through untouched, with no prompt at all.
+
+    ask_fn defaults to the builtin input(); tests inject a fake one instead of monkeypatching
+    builtins, same spirit as deck.check_deck's injected lookup callback."""
+    for name in dict.fromkeys(hints.CARD_RE.findall(question)):  # dedupe, preserve first-seen order
+        candidates = retriever.lookup_card_candidates(name)
+        if len(candidates) <= 1:
+            continue
+        print(f"\n'{name}' could mean more than one card:")
+        for i, c in enumerate(candidates, 1):
+            print(f"  {i}) {c['name']} - {c.get('type_line', '')}")
+        choice = ask_fn(f"Which did you mean? [1-{len(candidates)}, default 1]: ").strip()
+        try:
+            chosen = candidates[int(choice) - 1]
+        except (ValueError, IndexError):
+            chosen = candidates[0]  # unrecognized input - fall back to the top-ranked candidate
+        question = question.replace(f"[[{name}]]", f"[[{chosen['name']}]]")
+    return question
+
+
 def answer(retriever, question, deck_text=None, fmt=None):
+    question = resolve_card_mentions(retriever, question)
     result = retriever.retrieve(question)
     fmt = fmt or result["hints"].format or DEFAULT_FORMAT
     result["hints"].format = fmt

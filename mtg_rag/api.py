@@ -101,14 +101,22 @@ def search_rules(q: str, k: int = 8):
 
 
 class TrainStartRequest(BaseModel):
-    tier: str  # one of mtg_rag.models.sizing.PRESETS - the frontend's other 4 named presets
-    # and any "custom" architecture have no backend equivalent yet, so this 400s for those.
+    layers: list[dict]  # the full architecture payload - see models/gpt.py's GPTConfig docstring
+    n_embd: int
+    block_size: int
     source: str  # "mtg-rules" | "mtg-cards" | "both" - matches train.build_corpus(source=...)
     sample_size: int
     batch_size: int
     val_split: float
     epochs: int
     purpose: str | None = None
+    tier: str | None = None  # display label only (e.g. "nano") when the caller happens to know one
+    # Advanced, optional overrides for train.py's TrainConfig defaults (3e-4, 20, 0.1, 1.0) -
+    # omitting any of them means the backend just uses its own default.
+    lr: float | None = None
+    warmup_steps: int | None = None
+    weight_decay: float | None = None
+    grad_clip: float | None = None
 
 
 class TrainStartResponse(BaseModel):
@@ -118,6 +126,8 @@ class TrainStartResponse(BaseModel):
 class TrainStatusResponse(BaseModel):
     status: str
     points: list[dict]
+    samples: list[dict]
+    layer_stats: list[float] | None = None
     error: str | None = None
 
 
@@ -125,9 +135,11 @@ class TrainStatusResponse(BaseModel):
 def start_training(req: TrainStartRequest):
     try:
         run_id = train_service.start_run(
-            tier=req.tier, source=req.source, sample_size=req.sample_size,
+            layers=req.layers, n_embd=req.n_embd, block_size=req.block_size,
+            source=req.source, sample_size=req.sample_size,
             batch_size=req.batch_size, val_split=req.val_split, epochs=req.epochs,
-            purpose=req.purpose,
+            purpose=req.purpose, tier=req.tier,
+            lr=req.lr, warmup_steps=req.warmup_steps, weight_decay=req.weight_decay, grad_clip=req.grad_clip,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -141,7 +153,8 @@ def training_status(run_id: str):
         raise HTTPException(status_code=404, detail=f"no training run {run_id!r}")
     meta = status["meta"]
     return TrainStatusResponse(
-        status=meta.get("status", "unknown"), points=status["points"], error=meta.get("error")
+        status=meta.get("status", "unknown"), points=status["points"], samples=status["samples"],
+        layer_stats=status["layer_stats"], error=meta.get("error"),
     )
 
 

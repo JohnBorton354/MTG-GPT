@@ -1,12 +1,23 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ReactFlow, Background, Controls } from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
 import { useAppStore } from "../store";
 import { useUiStore } from "../uiStore";
 import LossChart from "../charts/LossChart";
+import MetricChart from "../charts/MetricChart";
+import BlockNode from "../builder/BlockNode";
+import { archDiagram } from "../builder/archDiagram";
 import { runTrainingSimulation } from "../training/simulate";
 import { startRealTraining } from "../training/realTrain";
-import { dataSourceInfo, REAL_TRAINING_TIERS, type TrainingConfig, type TrainingVersion } from "../types";
+import { dataSourceInfo, type TrainingConfig, type TrainingVersion } from "../types";
 import { StatusBadge, PurposeBadge } from "../components/Badges";
 
+const nodeTypes = { block: BlockNode };
+
+// The 4 "advanced" fields mirror mtg_rag/train.py's TrainConfig dataclass defaults exactly
+// (lr=3e-4, warmup_steps=20, weight_decay=0.1, grad_clip=1.0) - pre-filling them here rather
+// than leaving them undefined means the Advanced section shows real numbers a user can tweak,
+// with zero behavior change for anyone who never opens it.
 const DEFAULT_CONFIG: Omit<TrainingConfig, "modelId"> = {
   sourceIndex: "both",
   sampleSize: 2000,
@@ -14,6 +25,10 @@ const DEFAULT_CONFIG: Omit<TrainingConfig, "modelId"> = {
   valSplit: 0.1,
   epochs: 3,
   liveVisualization: true,
+  learningRate: 3e-4,
+  warmupSteps: 20,
+  weightDecay: 0.1,
+  gradClip: 1.0,
 };
 
 export default function TrainingTab() {
@@ -27,6 +42,7 @@ export default function TrainingTab() {
 
   const [modelId, setModelId] = useState<string | null>(target ?? models[0]?.id ?? null);
   const [cfg, setCfg] = useState(DEFAULT_CONFIG);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [viewedVersionId, setViewedVersionId] = useState<string | null>(null);
   const cancelRef = useRef<(() => void) | null>(null);
 
@@ -42,6 +58,10 @@ export default function TrainingTab() {
   const isRunning = runningVersion != null;
   const viewed = versions.find((v) => v.id === viewedVersionId) ?? versions.at(-1) ?? null;
   const source = dataSourceInfo(cfg.sourceIndex);
+  const diagram = useMemo(
+    () => (model ? archDiagram(model.arch, viewed?.layerStats) : null),
+    [model, viewed?.layerStats]
+  );
 
   if (models.length === 0) {
     return (
@@ -69,20 +89,13 @@ export default function TrainingTab() {
     const startedAt = Date.now();
     const versionId = crypto.randomUUID();
     const label = `v${versions.length + 1}`;
-    const tier = model.arch.tier;
-    const canUseBackend = REAL_TRAINING_TIERS.has(tier);
 
     setViewedVersionId(versionId);
     setModelStatus(modelId, "training");
     addTrainingVersion({
       id: versionId, modelId, label, config: fullCfg, status: "running", points: [], startedAt,
-      backend: canUseBackend ? "real" : "simulated",
+      backend: "real",
     });
-
-    if (!canUseBackend) {
-      runSimulated(fullCfg, versionId);
-      return;
-    }
 
     // startRealTraining's initial POST is async, so there's a window between here and
     // cancelRef actually pointing at the real handle's cancel fn. If Stop gets clicked during
@@ -95,8 +108,10 @@ export default function TrainingTab() {
 
     try {
       const handle = await startRealTraining(
-        fullCfg, tier, model.purpose,
-        (points) => updateTrainingVersion(modelId, versionId, { points }),
+        fullCfg, model.arch, model.purpose,
+        (update) => updateTrainingVersion(modelId, versionId, {
+          points: update.points, samples: update.samples, layerStats: update.layerStats,
+        }),
         (outcome, error) => {
           // Read the store directly rather than closing over the `versions` from render time -
           // this callback fires later, asynchronously, after who knows how many renders.
@@ -117,10 +132,11 @@ export default function TrainingTab() {
         cancelRef.current = handle.cancel;
       }
     } catch {
-      // backend unreachable, or it rejected this tier server-side (shouldn't happen given the
-      // REAL_TRAINING_TIERS check above, but the backend is the source of truth) - fall back
-      // to the simulated curve rather than leaving this version stuck at "running" forever,
-      // unless the user already hit Stop while this was still starting.
+      // Backend unreachable, or it rejected the architecture server-side (the frontend already
+      // validates via archValidationError before a model can be saved, but the backend is the
+      // final source of truth) - fall back to the simulated curve rather than leaving this
+      // version stuck at "running" forever, unless the user already hit Stop while this was
+      // still starting.
       if (cancelledEarly) {
         const latest = useAppStore.getState().trainingVersions[modelId] ?? [];
         setModelStatus(modelId, latest.some((v) => v.status === "done") ? "trained" : "untrained");
@@ -246,6 +262,71 @@ export default function TrainingTab() {
           loss rising while train loss keeps falling.
         </p>
 
+        <p
+          className="secondary-text"
+          style={{ fontSize: "0.8rem", cursor: "pointer", userSelect: "none", marginBottom: advancedOpen ? "0.5rem" : "0.75rem" }}
+          onClick={() => setAdvancedOpen((o) => !o)}
+        >
+          Advanced {advancedOpen ? "▲" : "▼"}
+        </p>
+        {advancedOpen && (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.75rem", marginBottom: "0.75rem" }}>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Learning rate
+              <input
+                type="number"
+                min={0}
+                step={0.0001}
+                value={cfg.learningRate}
+                disabled={isRunning}
+                onChange={(e) => setCfg({ ...cfg, learningRate: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Warmup steps
+              <input
+                type="number"
+                min={0}
+                value={cfg.warmupSteps}
+                disabled={isRunning}
+                onChange={(e) => setCfg({ ...cfg, warmupSteps: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Weight decay
+              <input
+                type="number"
+                min={0}
+                step={0.01}
+                value={cfg.weightDecay}
+                disabled={isRunning}
+                onChange={(e) => setCfg({ ...cfg, weightDecay: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Grad clip
+              <input
+                type="number"
+                min={0}
+                step={0.1}
+                value={cfg.gradClip}
+                disabled={isRunning}
+                onChange={(e) => setCfg({ ...cfg, gradClip: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <p className="muted" style={{ fontSize: "0.74rem", gridColumn: "1 / -1", margin: 0 }}>
+              Learning rate warms up linearly for this many steps, then cosine-decays; weight decay
+              shrinks weights toward zero each step (regularization); grad clip caps the combined
+              gradient norm per step, guarding against an unlucky batch taking an oversized step.
+              Only affects real backend training — the simulated curve ignores these.
+            </p>
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: "0.5rem" }}>
           <button className="primary" onClick={() => void start()} disabled={isRunning || !modelId}>
             {isRunning ? "Training…" : "Start training"}
@@ -254,12 +335,6 @@ export default function TrainingTab() {
             Stop
           </button>
         </div>
-        {model && !REAL_TRAINING_TIERS.has(model.arch.tier) && (
-          <p className="muted" style={{ fontSize: "0.78rem", marginTop: "0.5rem" }}>
-            "{model.arch.tier}" has no matching backend architecture yet (only nano/small/medium/large
-            do) — this run will use the simulated curve below instead of real PyTorch training.
-          </p>
-        )}
         {!cfg.liveVisualization && (
           <p className="muted" style={{ fontSize: "0.78rem", marginTop: "0.5rem" }}>
             Visualization off only changes the simulated path: progress is flushed in large
@@ -273,6 +348,11 @@ export default function TrainingTab() {
         <div className="card">
           <p className="panel-title">
             {viewed.label} loss {viewed.status === "running" ? `(step ${viewed.points.at(-1)?.step})` : `— ${viewed.status}`}
+            {viewed.points.at(-1)?.tokensPerSec != null && (
+              <span className="muted" style={{ fontWeight: 400, fontSize: "0.78rem", marginLeft: "0.6rem" }}>
+                ~{Math.round(viewed.points.at(-1)!.tokensPerSec!).toLocaleString()} tok/s
+              </span>
+            )}
           </p>
           <LossChart points={viewed.points} />
           <p className="muted" style={{ fontSize: "0.76rem", marginTop: "0.5rem" }}>
@@ -284,13 +364,77 @@ export default function TrainingTab() {
                 <code>{viewed.runId ?? "pending"}</code>) — not SFT, so it's next-token prediction over the
                 raw corpus, not yet fine-tuned for {model ? model.purpose : "this purpose"} specifically.</>
             ) : (
-              <>This curve is simulated (<code>training/simulate.ts</code>) — see PLAN.md Phase 2 for why
-                (architecture has no backend yet, or the backend was unreachable when this run started).</>
+              <>This curve is simulated (<code>training/simulate.ts</code>) — the backend was unreachable
+                when this run started, so it fell back to a synthetic preview instead of real training.</>
             )}
             {viewed.status === "error" && viewed.error && (
               <><br /><strong>Error:</strong> {viewed.error}</>
             )}
           </p>
+
+          {viewed.backend === "real" && viewed.points.some((p) => p.lr != null) && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "0.75rem", marginTop: "0.75rem" }}>
+              <div>
+                <p className="muted" style={{ fontSize: "0.74rem", marginBottom: "0.1rem" }}>Learning rate</p>
+                <MetricChart points={viewed.points} dataKey="lr" name="lr" color="var(--series-yellow)" />
+              </div>
+              <div>
+                <p className="muted" style={{ fontSize: "0.74rem", marginBottom: "0.1rem" }}>
+                  Gradient norm {viewed.config.gradClip != null && `(clip at ${viewed.config.gradClip})`}
+                </p>
+                <MetricChart points={viewed.points} dataKey="gradNorm" name="grad norm" color="var(--series-red)" />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {viewed && viewed.backend === "real" && diagram && (
+        <div className="card">
+          <p className="panel-title">Live activation diagram</p>
+          <p className="muted" style={{ fontSize: "0.76rem", marginTop: "-0.3rem", marginBottom: "0.5rem" }}>
+            {viewed.layerStats ? (
+              <>Each layer tinted by its normalized mean |activation| in the most recent eval pass
+                (every eval checkpoint, averaged over several val batches) — not a live view of
+                every single training step.</>
+            ) : (
+              <>Waiting for the first eval checkpoint before any layer has an activation snapshot.</>
+            )}
+          </p>
+          <div style={{ height: "14rem", border: "1px solid var(--border)", borderRadius: "8px", background: "var(--surface-1)" }}>
+            <ReactFlow
+              key={`${model?.id}-${viewed.id}`}
+              nodes={diagram.nodes}
+              edges={diagram.edges}
+              nodeTypes={nodeTypes}
+              nodesDraggable={false}
+              nodesConnectable={false}
+              elementsSelectable={false}
+              fitView
+            >
+              <Background />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          </div>
+        </div>
+      )}
+
+      {viewed && viewed.backend === "real" && viewed.samples && viewed.samples.length > 0 && (
+        <div className="card">
+          <p className="panel-title">Live sample generation</p>
+          <p className="muted" style={{ fontSize: "0.76rem", marginTop: "-0.3rem", marginBottom: "0.5rem" }}>
+            Raw, character-level model output sampled every eval checkpoint — expect gibberish
+            early on, word-like fragments later. Not SFT, so it's continuing the raw corpus, not
+            answering a question.
+          </p>
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", maxHeight: "14rem", overflow: "auto" }}>
+            {[...viewed.samples].reverse().map((s) => (
+              <div key={s.step} style={{ background: "var(--surface-2)", borderRadius: "4px", padding: "0.4rem 0.6rem" }}>
+                <div className="muted" style={{ fontSize: "0.7rem", marginBottom: "0.15rem" }}>step {s.step}</div>
+                <code style={{ fontSize: "0.78rem", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{s.text}</code>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

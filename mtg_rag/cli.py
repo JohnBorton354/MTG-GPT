@@ -6,6 +6,7 @@
     python -m mtg_rag data view --show-masking "Kozilek, Butcher of Truth"
     python -m mtg_rag train --tier nano --steps 200 --source both   # pretrain a GPT (SFT not built yet)
     python -m mtg_rag train --tier nano --dry-run                   # param-count preview, no training
+    python -m mtg_rag train-embed --tier nano --steps 200 --source both  # contrastive encoder (Phase 5)
     python -m mtg_rag use "what does trample do"            # retrieval, + a trained model once one exists
     python -m mtg_rag                                       # interactive numbered menu
 
@@ -16,8 +17,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import ask, ingest_cards, ingest_rules, registry, train
+from . import ask, ingest_cards, ingest_rules, registry, train, train_embed
 from .dataview import show_lookup, show_masking
+from .models.encoder import ENCODER_PRESETS
 from .models.sizing import PRESETS, describe
 from .retrieve import Retriever
 
@@ -44,8 +46,27 @@ def cmd_train(args):
         print(f"tier={args.tier}: ~{params:,} params (pre-vocab-finalization estimate)\n  {cfg}")
         return
     print(f"Pretraining tier={args.tier} source={args.source} steps={args.steps} device={args.device} ...")
+    preset = PRESETS[args.tier]  # the CLI only offers the 4 named presets, not a full layer editor
     run_id = train.run_pretrain(
-        tier=args.tier, source=args.source, max_steps=args.steps, device=args.device, purpose=args.purpose,
+        layers=preset["layers"], n_embd=preset["n_embd"], block_size=preset["block_size"],
+        source=args.source, max_steps=args.steps, device=args.device, purpose=args.purpose,
+        tier=args.tier,
+        lr=args.lr, warmup_steps=args.warmup_steps, weight_decay=args.weight_decay, grad_clip=args.grad_clip,
+    )
+    run = registry.load_run(run_id)
+    print(f"{run_id}: {run['meta']['status']} -> {registry.run_dir(run_id)}")
+
+
+def cmd_train_embed(args):
+    """Contrastive pretraining for the bidirectional encoder in models/encoder.py (Phase 5) -
+    see train_embed.py's module docstring for how this differs from cmd_train's GPT pretraining."""
+    if args.dry_run:
+        params, cfg = describe(ENCODER_PRESETS[args.tier])
+        print(f"tier={args.tier}: ~{params:,} params (pre-vocab-finalization estimate)\n  {cfg}")
+        return
+    print(f"Contrastive pretraining tier={args.tier} source={args.source} steps={args.steps} device={args.device} ...")
+    run_id = train_embed.run_embed_pretrain(
+        tier=args.tier, source=args.source, max_steps=args.steps, device=args.device,
     )
     run = registry.load_run(run_id)
     print(f"{run_id}: {run['meta']['status']} -> {registry.run_dir(run_id)}")
@@ -97,6 +118,17 @@ def build_parser():
     train_p.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
     train_p.add_argument("--purpose", default=None, choices=["game_state", "deck_building"])
     train_p.add_argument("--dry-run", action="store_true", help="print the param-count estimate, don't train")
+    train_p.add_argument("--lr", type=float, default=None, help="default: TrainConfig's 3e-4")
+    train_p.add_argument("--warmup-steps", type=int, default=None, help="default: TrainConfig's 20")
+    train_p.add_argument("--weight-decay", type=float, default=None, help="default: TrainConfig's 0.1")
+    train_p.add_argument("--grad-clip", type=float, default=None, help="default: TrainConfig's 1.0")
+
+    train_embed_p = sub.add_parser("train-embed", help="contrastively pretrain the bidirectional encoder (Phase 5)")
+    train_embed_p.add_argument("--tier", default="nano", choices=list(ENCODER_PRESETS), help="architecture preset")
+    train_embed_p.add_argument("--steps", type=int, default=200, help="max training steps")
+    train_embed_p.add_argument("--source", default="both", choices=["mtg-rules", "mtg-cards", "both"])
+    train_embed_p.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
+    train_embed_p.add_argument("--dry-run", action="store_true", help="print the param-count estimate, don't train")
 
     use = sub.add_parser("use", help="answer a question via retrieval + (once trained) a local model")
     use.add_argument("question", nargs="*")
@@ -116,6 +148,8 @@ def run(args):
             print("Pass a data subcommand: pull or view.")
     elif args.command == "train":
         cmd_train(args)
+    elif args.command == "train-embed":
+        cmd_train_embed(args)
     elif args.command == "use":
         cmd_use(args)
     else:
@@ -158,9 +192,23 @@ def menu_train():
     steps = int(_ask("Max steps", "200"))
     source = _ask("Source (mtg-rules/mtg-cards/both)", "both")
     purpose = _ask("Purpose (game_state/deck_building, blank to leave unset)")
+    # lr/warmup_steps/weight_decay/grad_clip: None each, i.e. TrainConfig's own defaults - the
+    # interactive menu doesn't prompt for these (use `python -m mtg_rag train --lr ...` etc.
+    # directly for that), to keep this quick path quick.
     cmd_train(argparse.Namespace(
         tier=tier, steps=steps, source=source, device="auto", purpose=purpose or None, dry_run=False,
+        lr=None, warmup_steps=None, weight_decay=None, grad_clip=None,
     ))
+
+
+def menu_train_embed():
+    tier = _ask("Tier (nano/small)", "nano")
+    if _yes("Dry run only (param-count estimate, no training)? (y/N)"):
+        cmd_train_embed(argparse.Namespace(tier=tier, dry_run=True))
+        return
+    steps = int(_ask("Max steps", "200"))
+    source = _ask("Source (mtg-rules/mtg-cards/both)", "both")
+    cmd_train_embed(argparse.Namespace(tier=tier, steps=steps, source=source, device="auto", dry_run=False))
 
 
 def menu_use():
@@ -174,6 +222,7 @@ MENU = [
     ("data pull cards", menu_data_pull_cards),
     ("data view (lookup / self-reference masking)", menu_data_view),
     ("train (pretrain a GPT)", menu_train),
+    ("train-embed (contrastive encoder, Phase 5)", menu_train_embed),
     ("use (ask a question)", menu_use),
 ]
 

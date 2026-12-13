@@ -47,10 +47,20 @@ and neither one is a hosted API call at any point, including as a fallback.
 3. **Phase 2:** Tokenizer + model architectures + a real causal-LM pretraining loop (PyTorch,
    the project's #2 learning goal) are built (`mtg_rag/train.py`, `models/gpt.py`,
    `tokenizer.py`) and wired end to end: `python -m mtg_rag train` and the frontend's Training
-   tab (via `/api/train`, `mtg_rag/train_service.py`) both launch real runs for the 4 presets
-   that map onto a backend architecture (nano/small/medium/large - custom/hybrid architectures
-   from the Build Model tab still use the simulated curve, since nothing in `models/gpt.py`
-   builds a heterogeneous per-layer model yet). Still pending: purpose-specific fine-tuning
+   tab (via `/api/train`, `mtg_rag/train_service.py`) both launch real runs. `models/gpt.py` was
+   generalized to build *any* ordered layer stack the Build Model tab can construct (not just the
+   4 uniform nano/small/medium/large presets) - every architecture, including custom/hybrid
+   stacks, trains for real now; `training/simulate.ts`'s curve is only a fallback for a
+   genuinely unreachable backend. The layer-kind palette grew beyond attention/mlp/conv1d/norm to
+   include gated MLP (SwiGLU), local/windowed attention, grouped-query attention (`n_kv_head`),
+   RMSNorm, and depthwise conv1d - each a real, documented param/capability tradeoff, not just a
+   cosmetic option (see `LAYER_KINDS` in `types.ts` and the Build Model tab's Layer guide card).
+   Training hyperparameters (learning rate, warmup steps, weight decay, grad clip) are exposed
+   as an Advanced section in the Training tab. Training is no longer just a loss curve: a Live
+   sample generation card shows raw `model.generate()` output at each eval checkpoint, LR/grad-norm
+   mini-charts and a tokens/sec readout sit alongside the loss chart, and a Live activation
+   diagram reuses the Build Model tab's architecture diagram, tinting each layer by its measured
+   mean |activation| at the most recent checkpoint. Still pending: purpose-specific fine-tuning
    (SFT) for `game_state`/`deck_building`, which needs a labeled dataset that doesn't exist yet,
    and the real router/classifier (trained on logged query→route pairs), a stretch goal of this
    phase rather than a prerequisite for it.
@@ -77,10 +87,14 @@ in the browser (Zustand + localStorage) until Phase 2 needs a real backend store
    trained) and purpose. Click through to view a model's block diagram, delete it, or send it to
    the Training tab.
 4. **Training** — pick an untrained model, choose how its data is pulled in (source index,
-   sample size, batch size, train/val split), and start a (currently simulated) training run.
-   Live-visualizes progress (loss curve, throughput) with a toggle to turn visualization off for
-   faster (simulated) throughput — mirrors the real tradeoff once actual PyTorch training lands
-   in Phase 2 (visualization/logging overhead vs. raw training speed).
+   sample size, batch size, train/val split, plus an Advanced section for lr/warmup/weight
+   decay/grad clip), and start a real PyTorch pretraining run for any architecture (falls back
+   to a simulated curve only if the backend is unreachable). Live-visualizes loss/val-loss, a
+   learning-rate and gradient-norm chart, a tokens/sec readout, a live sample-generation card
+   (raw `model.generate()` output at each eval checkpoint), and a live per-layer activation
+   diagram (the Build Model tab's architecture diagram, tinted by measured activation). The
+   live-visualization toggle only affects the simulated fallback's rendering cadence, not real
+   runs, which always poll the backend at a fixed interval regardless.
 5. **Chat** — pick a topic (or "All") and a trained model, then prompt it. Routes through the
    model's assigned purpose; responses are stubbed until Phase 2/3 wire real inference.
 6. **Compare** — pick a purpose (one of the 5 routes) and see that purpose's benchmark suite:
@@ -100,6 +114,9 @@ in the browser (Zustand + localStorage) until Phase 2 needs a real backend store
 - `GET /api/rules/search?q=` — wraps `Retriever.search_rules`.
 - `POST /api/classify` — heuristic stub (reuses `hints.extract`) returning a route + per-class
   confidence, so the frontend has something real-ish to visualize before a trained classifier exists.
+- `POST /api/train/start`, `GET /api/train/{run_id}`, `POST /api/train/{run_id}/stop` — real
+  pretraining runs (`mtg_rag/train_service.py` launches `train.run_pretrain` on a background
+  thread; the frontend polls status rather than anything push-based).
 
 Elasticsearch connection failures are caught and surfaced as a clear JSON error rather than a
 500 crash, since standing up ES + ingesting data is out of scope for this frontend-focused phase.

@@ -1,12 +1,19 @@
-"""A decoder-only transformer (nanoGPT-style), sized to land in 1M-50M params.
+"""A decoder-only transformer (nanoGPT-style), sized to land in 1M-50M params, built from an
+arbitrary ordered sequence of heterogeneous sublayers rather than one homogeneous repeated block.
 
-GPTConfig is the same shape the frontend's ArchConfig designs (n_layer/n_head/n_embd/
-block_size/vocab_size) - this is the class that translates that design into the actual
-PyTorch nn.Module graph: embedding tables, a stack of attention+MLP blocks, and the output
-head, wired together in forward(). Causal self-attention masks each token to attend only to
-positions <= itself, since the model generates one token at a time; this is the opposite of
-the bidirectional encoder planned for the embedding model (Phase 5), which attends over the
-whole input because it only ever produces one pooled vector, never generates token-by-token.
+GPTConfig.layers is the same shape the frontend's ArchConfig.layers designs - a plain list of
+layer-spec dicts (e.g. {"kind": "attention", "n_head": 8}), kept as dicts rather than a dataclass
+hierarchy specifically because registry.py's save_run does `arch=vars(gcfg)` then raw json.dumps
+with no custom encoder; a dataclass list there would raise TypeError at save time. GPT.__init__
+is the class that dispatches each spec to the right nn.Module and wires the whole stack together;
+forward()/generate()/num_params() stay fully agnostic to what's actually in the stack, since every
+entry - whatever it's built from - is just a (B, T, C) -> (B, T, C) callable by the time the list
+is assembled.
+
+Causal self-attention masks each token to attend only to positions <= itself, since the model
+generates one token at a time; this is the opposite of the bidirectional encoder planned for the
+embedding model (Phase 5), which attends over the whole input because it only ever produces one
+pooled vector, never generates token-by-token.
 
 This file is deliberately over-commented relative to normal production code: one of this
 project's explicit learning goals (see CLAUDE.md) is building real depth in PyTorch, not just
@@ -27,15 +34,26 @@ from torch.nn import functional as F
 
 @dataclass
 class GPTConfig:
-    """Plain dataclass, not an nn.Module - it carries no tensors, just the integers that
-    describe the architecture's shape, so it can be freely copied/serialized to JSON
-    (registry.py writes one of these verbatim as a run's arch.json) before any PyTorch
-    object exists."""
+    """Plain dataclass, not an nn.Module - it carries no tensors, just the data that describes
+    the architecture's shape, so it can be freely copied/serialized to JSON (registry.py writes
+    one of these verbatim as a run's arch.json) before any PyTorch object exists.
+
+    layers: an ordered list of plain dicts, one per sublayer, e.g.
+        [{"kind": "attention", "n_head": 4}, {"kind": "mlp", "hidden_mult": 4}, ...]
+    Recognized kinds and their spec keys - see LAYER_BUILDERS/LAYER_VALIDATORS below for the
+    authoritative per-kind behavior:
+        attention / local_attention : n_head, n_kv_head (optional, default n_head),
+                                       window_size (local_attention only; None for attention)
+        mlp                         : hidden_mult
+        gated_mlp                   : hidden_mult
+        conv1d                      : kernel_size, depthwise (optional, default False)
+        norm                        : variant ("layer" | "rms", optional, default "layer") -
+                                       the only kind with NO wrapping residual (see StandaloneNorm)
+    """
 
     vocab_size: int
     block_size: int  # max sequence length the positional embedding table supports
-    n_layer: int  # number of stacked transformer Blocks
-    n_head: int  # number of attention heads per Block
+    layers: list  # list[dict] - see docstring above
     n_embd: int  # embedding width (== "C" in shape comments below)
     dropout: float = 0.0
     bias: bool = False  # nanoGPT finding: no Linear/LayerNorm biases trains just as well, fewer params
@@ -43,8 +61,16 @@ class GPTConfig:
     def __post_init__(self):
         # dataclasses run __post_init__ right after the generated __init__ assigns all the
         # fields above, so this is the right place for cross-field validation.
-        if self.n_embd % self.n_head != 0:
-            raise ValueError(f"n_embd ({self.n_embd}) must be divisible by n_head ({self.n_head})")
+        if not self.layers:
+            raise ValueError("GPTConfig.layers must be non-empty")
+        known_kinds = set(LAYER_BUILDERS) | {"norm"}
+        for i, spec in enumerate(self.layers):
+            kind = spec.get("kind")
+            if kind not in known_kinds:
+                raise ValueError(f"layer {i}: unknown kind {kind!r} (expected one of {sorted(known_kinds)})")
+            err = LAYER_VALIDATORS.get(kind, lambda _spec, _config: None)(spec, self)
+            if err:
+                raise ValueError(f"layer {i} ({kind}): {err}")
 
 
 class LayerNorm(nn.Module):
@@ -55,244 +81,400 @@ class LayerNorm(nn.Module):
     not across time - that's what makes it "layer" norm rather than "batch" norm), subtract
     the mean and divide by the standard deviation across the C channels, then apply a learned
     per-channel scale (weight) and shift (bias). This keeps activations in a stable range as
-    they flow through many stacked blocks, which is what makes deep transformers trainable.
+    they flow through many stacked sublayers, which is what makes deep transformers trainable.
     """
 
     def __init__(self, ndim, bias):
-        super().__init__()  # mandatory first line in any nn.Module subclass's __init__: it
-        # sets up the internal bookkeeping (parameter/submodule registries) that everything
-        # below depends on. Skipping this is a common beginner bug that fails silently at
-        # first and then confusingly later (e.g. .to(device) won't move these tensors).
-
-        # nn.Parameter wraps a plain tensor so PyTorch tracks it specially: it shows up in
-        # self.parameters() (what optimizers update), gets moved by .to(device)/.cuda(), and
-        # is included in state_dict() for saving/loading checkpoints. A bare `torch.ones(ndim)`
-        # assigned to self.weight would just be inert data - none of that machinery would apply.
+        super().__init__()
         self.weight = nn.Parameter(torch.ones(ndim))
         self.bias = nn.Parameter(torch.zeros(ndim)) if bias else None
 
     def forward(self, x):
-        # F.layer_norm is the *functional* counterpart to the nn.LayerNorm module: same math,
-        # but called as a plain function with the weight/bias passed in explicitly rather than
-        # stored on a module object. Used here instead of nn.LayerNorm purely because
-        # nn.LayerNorm's constructor doesn't accept bias=None - the actual normalization math
-        # is identical. self.weight.shape is the "normalized_shape" arg: which trailing
-        # dimensions of x to normalize over (here, just the last one, size ndim == n_embd).
         return F.layer_norm(x, self.weight.shape, self.weight, self.bias, 1e-5)
+
+
+class RMSNorm(nn.Module):
+    """The other half of GPTConfig.layers' "norm" kind's variant choice. LayerNorm does two
+    reductions per token - subtract the mean (centering), then divide by the standard deviation
+    (scaling) - before applying a learned scale and shift. RMSNorm drops the centering step
+    entirely: it divides by the root-mean-square of the channels (no mean subtraction) and
+    applies only a learned scale, no shift. That's one reduction instead of two and one learned
+    vector instead of two, at the cost of a (small, empirically near-negligible) loss of the
+    "re-centering" effect. This is what most current-generation LLMs (Llama, Mistral, ...) use in
+    place of LayerNorm; the two are close enough in practice that this project exposes the choice
+    per standalone-norm block rather than picking one and hardcoding it everywhere.
+    """
+
+    def __init__(self, ndim, eps=1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(ndim))
+        self.eps = eps
+
+    def forward(self, x):
+        # pow(2).mean(-1) is the mean squared value per token (the "mean square" in
+        # "root-mean-square"); add(eps) guards the sqrt below against a zero vector; dividing x
+        # by that root rescales each token's vector to unit RMS before the learned scale.
+        rms = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).sqrt()
+        return x / rms * self.weight
+
+
+def _make_norm(n_embd, bias, variant="layer"):
+    """Dispatch on StandaloneNorm's variant string to the actual norm class - the one place
+    "layer" vs. "rms" gets resolved, so both PreNormResidual (always LayerNorm internally) and
+    StandaloneNorm (either, per spec) can't drift into separately re-implementing the choice."""
+    if variant == "rms":
+        return RMSNorm(n_embd)
+    return LayerNorm(n_embd, bias)
+
+
+class PreNormResidual(nn.Module):
+    """Generic "pre-norm residual" wrapper: x = x + sublayer(norm(x)). Every mixing kind
+    (attention, local_attention, mlp, gated_mlp, conv1d) is built once by its own constructor
+    below, then wrapped in exactly one of these - this is the one place "normalize, run the
+    sublayer, add the result back onto the un-normalized input" is written, instead of that
+    pattern being inlined twice (once for attention, once for mlp) the way a fixed Block used to.
+    The `x +` part is the actual residual/skip connection - it gives gradients a direct,
+    unimpeded path backward through every sublayer during backprop (autograd can route a
+    gradient straight through a `+` to both of its inputs unchanged), which is what makes
+    networks with many stacked sublayers trainable at all.
+
+    The internal norm here is always plain LayerNorm (not RMSNorm) - the "layer" vs "rms" choice
+    the frontend exposes is scoped to the standalone "norm" layer kind (StandaloneNorm below),
+    not to every sublayer's own internal pre-norm, to keep the default path's behavior unchanged.
+    """
+
+    def __init__(self, n_embd, bias, sublayer):
+        super().__init__()
+        self.norm = LayerNorm(n_embd, bias)
+        self.sublayer = sublayer
+
+    def forward(self, x):
+        return x + self.sublayer(self.norm(x))
+
+
+class StandaloneNorm(nn.Module):
+    """The "norm" layer kind: x = norm(x), no sublayer, no residual add. This isn't a new
+    invention - it's exactly how the model's final `ln_f` already behaves (normalize right
+    before the output head, nothing added back) - this class just makes that same "bare
+    normalization, no residual" pattern selectable anywhere mid-stack, not only at the end.
+    Stacking two of these back to back is nearly a no-op beyond the learned affine (an
+    already-normalized vector has ~zero mean/unit variance, so renormalizing again does little);
+    it's more useful placed right after the embedding, or between two structurally different
+    sub-stacks, than wedged between every pair of mixing layers.
+    """
+
+    def __init__(self, n_embd, bias, variant="layer"):
+        super().__init__()
+        self.norm = _make_norm(n_embd, bias, variant)
+
+    def forward(self, x):
+        return self.norm(x)
 
 
 class CausalSelfAttention(nn.Module):
     """Multi-head causal self-attention: at each position, look back at all earlier positions
     (and itself) and compute a weighted average of their value vectors, where the weights come
-    from how well that position's "query" matches each earlier position's "key"."""
+    from how well that position's "query" matches each earlier position's "key". Also backs the
+    "local_attention" layer kind (window_size set) and grouped-query/multi-query attention
+    (n_kv_head < n_head) - both are parameterizations of this one class, not separate mechanisms.
+    """
 
-    def __init__(self, config):
+    def __init__(self, n_embd, n_head, block_size, dropout, bias, n_kv_head=None, window_size=None):
         super().__init__()
-        self.n_head = config.n_head
-        self.n_embd = config.n_embd
-        self.dropout = config.dropout
-        # One nn.Linear projecting to 3*n_embd computes the query, key, and value projections
-        # for every head in a single matrix multiply (one big matmul is more GPU-efficient than
-        # three smaller ones issued separately); they get split back apart in forward() below.
-        # nn.Linear(in, out) itself is just y = x @ W.T + b, with W shape (out, in) - a single
-        # learned affine transform; "bias=config.bias" means these particular Linears have no
-        # additive bias term when the project-wide bias=False setting is in effect.
-        self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd, bias=config.bias)  # q, k, v in one matmul
-        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        # nn.Dropout randomly zeroes elements with probability p during training (and rescales
-        # the survivors by 1/(1-p) so the expected sum is unchanged - "inverted dropout"). It's
-        # a no-op during eval(): every nn.Module has a self.training flag, flipped by calling
-        # .train()/.eval() on the whole model, and Dropout/BatchNorm are the layers that
-        # actually behave differently depending on it.
-        self.attn_dropout = nn.Dropout(config.dropout)
-        self.resid_dropout = nn.Dropout(config.dropout)
-        # torch's fused kernel is both faster and more memory-efficient than materializing the
-        # full (T, T) attention matrix; fall back to the explicit version when unavailable.
-        # hasattr() feature-detects the function rather than checking a version string, since
-        # scaled_dot_product_attention was added in a specific torch release.
+        self.n_head = n_head
+        self.n_kv_head = n_kv_head or n_head
+        self.n_embd = n_embd
+        self.dropout = dropout
+        self.window_size = window_size
+        head_dim = n_embd // n_head
+        # One Linear projecting to n_embd (Q) + 2*n_kv_head*head_dim (K, V) computes all three
+        # projections in a single matmul (cheaper than three separate ones). When n_kv_head ==
+        # n_head (the default - standard multi-head attention, zero behavior change from before
+        # grouped-query attention existed) this is exactly n_embd + 2*n_embd = 3*n_embd, an equal
+        # three-way split; it only becomes an *unequal* split once n_kv_head < n_head shrinks the
+        # K/V share. Q always stays n_head*head_dim == n_embd wide; only K/V shrink.
+        kv_width = 2 * self.n_kv_head * head_dim
+        self.c_attn = nn.Linear(n_embd, n_embd + kv_width, bias=bias)
+        self.c_proj = nn.Linear(n_embd, n_embd, bias=bias)
+        self.attn_dropout = nn.Dropout(dropout)
+        self.resid_dropout = nn.Dropout(dropout)
         self.flash = hasattr(F, "scaled_dot_product_attention")
-        if not self.flash:
-            # register_buffer stores a tensor as part of the module's state - moved by
-            # .to(device), saved/loaded with state_dict() - WITHOUT making it a trainable
-            # parameter (no gradient, never touched by an optimizer). A causal mask is exactly
-            # this: fixed data the forward pass needs, not something to learn. Contrast with
-            # nn.Parameter above, which is state that *does* get gradients.
-            # torch.tril zeroes out everything above the main diagonal of a ones matrix, giving
-            # a lower-triangular matrix: mask[i, j] == 1 iff j <= i, i.e. "position i may attend
-            # to position j". .view(1, 1, T, T) adds two singleton dims so this one mask
-            # broadcasts across every batch element and every head without copying it.
-            mask = torch.tril(torch.ones(config.block_size, config.block_size))
-            self.register_buffer("causal_mask", mask.view(1, 1, config.block_size, config.block_size))
+        # A combined causal + (optional) sliding-window mask, precomputed once at init rather
+        # than rebuilt every forward call. Always registered (not only when flash is
+        # unavailable) because window_size needs it regardless of flash support, and the memory
+        # cost (block_size^2 floats) is small at this project's scale.
+        mask = torch.tril(torch.ones(block_size, block_size))
+        if window_size is not None:
+            # torch.triu(..., diagonal=-(window_size-1)) is 1 wherever j >= i-(window_size-1),
+            # i.e. "not too far in the past"; multiplied against the causal tril, the combination
+            # keeps exactly mask[i,j] == 1 iff j <= i AND i-j < window_size - a causal window.
+            mask = mask * torch.triu(torch.ones(block_size, block_size), diagonal=-(window_size - 1))
+        self.register_buffer("causal_mask", mask.view(1, 1, block_size, block_size))
 
     def forward(self, x):
         B, T, C = x.size()  # x: (batch, sequence length, embedding width)
-        # self.c_attn(x) -> (B, T, 3C). .split(self.n_embd, dim=2) cuts that last dimension into
-        # three (B, T, C) chunks - the q, k, v this one big projection was computing together.
-        q, k, v = self.c_attn(x).split(self.n_embd, dim=2)
         head_dim = C // self.n_head
-        # Reshape each of (B, T, C) into (B, T, n_head, head_dim) - splitting the embedding
-        # width into n_head independent slices - then .transpose(1, 2) swaps the T and n_head
-        # axes to get (B, n_head, T, head_dim). That ordering puts (T, head_dim) as the last two
-        # dims, which is exactly the shape the batched matmul below needs: torch.matmul (and the
-        # @ operator) treats any leading dimensions as batch dimensions and multiplies the
-        # trailing two as ordinary 2D matrices, per batch element, automatically - so this one
-        # q @ k.T line is really running B*n_head independent small matrix multiplies at once.
-        k = k.view(B, T, self.n_head, head_dim).transpose(1, 2)  # (B, n_head, T, head_dim)
-        q = q.view(B, T, self.n_head, head_dim).transpose(1, 2)
-        v = v.view(B, T, self.n_head, head_dim).transpose(1, 2)
+        kv_dim = self.n_kv_head * head_dim
+        # Unequal split: Q always gets the full n_embd; K and V each get n_kv_head*head_dim,
+        # which equals n_embd only when n_kv_head == n_head (the old, still-default, behavior).
+        q, k, v = self.c_attn(x).split([self.n_embd, kv_dim, kv_dim], dim=2)
 
-        if self.flash:
-            # F.scaled_dot_product_attention does the entire block below - the matmul, the
-            # scaling, the causal mask, the softmax, the dropout, the second matmul - in one
-            # fused, fused-into-one-kernel call. is_causal=True tells it to apply exactly the
-            # same triangular masking as the manual causal_mask path, without ever materializing
-            # the full (B, n_head, T, T) score matrix in memory, which is where the memory and
-            # speed win comes from at longer sequence lengths. dropout_p is only applied when
-            # self.training is True (see the Dropout note above) - at eval/generation time it's
-            # forced to 0.0 explicitly here regardless of the configured rate.
+        q = q.view(B, T, self.n_head, head_dim).transpose(1, 2)  # (B, n_head, T, head_dim)
+        k = k.view(B, T, self.n_kv_head, head_dim).transpose(1, 2)  # (B, n_kv_head, T, head_dim)
+        v = v.view(B, T, self.n_kv_head, head_dim).transpose(1, 2)
+
+        if self.n_kv_head != self.n_head:
+            # Grouped-query attention: expand each of the n_kv_head key/value heads to cover
+            # n_head // n_kv_head query heads, via repeat_interleave (NOT .repeat/tile - that
+            # would reorder which query heads line up with which kv head; repeat_interleave
+            # keeps each kv head's block of query heads contiguous: [kv0,kv0,kv1,kv1,...]).
+            # Guarded behind this if so the common n_kv_head==n_head path pays no extra copy.
+            # (PyTorch 2.5+'s F.scaled_dot_product_attention(enable_gqa=True) does this
+            # repeat internally - not used here, for the same "show the mechanism once" reason
+            # CLAUDE.md asks for elsewhere in this file.)
+            groups = self.n_head // self.n_kv_head
+            k = k.repeat_interleave(groups, dim=1)
+            v = v.repeat_interleave(groups, dim=1)
+
+        # local_attention (window_size is not None) always takes the manual path below: an
+        # explicit attn_mask tensor doesn't reliably keep F.scaled_dot_product_attention's
+        # fastest fused kernel (is_causal=True and "no mask" are the cases that do), and at this
+        # project's block_size (256-384) the O(T^2) cost the fused kernel exists to avoid is
+        # negligible either way - a deliberate tradeoff, not a missed optimization.
+        if self.flash and self.window_size is None:
             y = F.scaled_dot_product_attention(
                 q, k, v, dropout_p=self.dropout if self.training else 0.0, is_causal=True
             )
         else:
-            # The explicit (non-fused) version, spelled out so the fused kernel above isn't a
-            # black box: q @ k.transpose(-2, -1) is (B, n_head, T, head_dim) @ (B, n_head,
-            # head_dim, T) -> (B, n_head, T, T), the raw "how much does query i resemble key j"
-            # dot-product scores. Dividing by sqrt(head_dim) ("scaled" dot-product attention) is
-            # the stabilizer from the original Transformer paper: without it, dot products over
-            # a wide head_dim grow large, pushing softmax into a near-one-hot regime with tiny
-            # gradients, before the model has had any chance to learn useful queries/keys.
             att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(head_dim))
-            # masked_fill writes -inf wherever causal_mask == 0 (i.e. "future" positions j > i),
-            # leaving everything else untouched. [:, :, :T, :T] slices the precomputed
-            # block_size x block_size buffer down to this call's actual sequence length T.
             att = att.masked_fill(self.causal_mask[:, :, :T, :T] == 0, float("-inf"))
-            # softmax(dim=-1) turns each row of scores into a probability distribution over the
-            # positions it's allowed to attend to; exp(-inf) == 0, so the masked-out future
-            # positions get exactly zero weight, never a tiny nonzero leak.
             att = self.attn_dropout(F.softmax(att, dim=-1))
-            # (B, n_head, T, T) @ (B, n_head, T, head_dim) -> (B, n_head, T, head_dim): each
-            # position's output is now a weighted average of every value vector it attended to.
             y = att @ v
 
-        # Undo the earlier reshape: transpose n_head and T back, then .view merges (n_head,
-        # head_dim) back into one C-sized dimension - concatenating every head's output side by
-        # side, exactly as described in "Attention Is All You Need". .contiguous() is required
-        # here because .transpose() returns a *view* with a non-standard memory layout (it only
-        # changes how strides are interpreted, not the underlying storage); .view() demands
-        # contiguous memory, so without this call PyTorch would raise a RuntimeError.
         y = y.transpose(1, 2).contiguous().view(B, T, C)  # concat heads back into one vector
-        # c_proj mixes information across the now-concatenated heads (each head only saw its own
-        # slice up to this point); resid_dropout is applied to what gets added back into the
-        # residual stream in Block.forward, not to attention's internal weights.
         return self.resid_dropout(self.c_proj(y))
 
 
 class MLP(nn.Module):
-    """The "feedforward" half of a transformer block: expand to 4x width, nonlinearity,
-    project back down. Unlike attention, this operates on each position independently - no
-    mixing across time here, which is why Block below needs both sub-layers."""
+    """The vanilla "feedforward" sublayer: expand to hidden_mult*d width, nonlinearity, project
+    back down. Operates on each position independently - no mixing across time here, which is
+    why a PreNormResidual-wrapped attention sublayer is still needed elsewhere in the stack for
+    any cross-position mixing to happen at all."""
 
-    def __init__(self, config):
+    def __init__(self, n_embd, hidden_mult, bias, dropout):
         super().__init__()
-        self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
-        # GELU (Gaussian Error Linear Unit): a smooth approximation to "turn off negative
-        # inputs" (like ReLU) that, unlike ReLU, has a continuous derivative everywhere -
-        # GPT-2/BERT's activation of choice. nn.GELU() has no learnable parameters; it's a pure
-        # elementwise function, so it could equally be called as F.gelu(x) with no module at all
-        # - it's wrapped as a module here only so it shows up in order when printing the model.
+        hidden = hidden_mult * n_embd
+        self.c_fc = nn.Linear(n_embd, hidden, bias=bias)
         self.gelu = nn.GELU()
-        self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
-        self.dropout = nn.Dropout(config.dropout)
+        self.c_proj = nn.Linear(hidden, n_embd, bias=bias)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
         return self.dropout(self.c_proj(self.gelu(self.c_fc(x))))
 
 
-class Block(nn.Module):
-    """One transformer block: attention (mixes information across positions) then MLP (mixes
-    information across channels at each position), each wrapped in a pre-norm + residual add."""
+class GatedMLP(nn.Module):
+    """SwiGLU-style gated feedforward (Llama/Mistral's feedforward sublayer): two separate
+    up-projections instead of one - a "gate" and a "value" - where the gate (passed through
+    SiLU) elementwise-multiplies the value before the down-projection. This is strictly more
+    expressive per hidden width than the plain MLP above (the gate lets the sublayer learn to
+    selectively suppress/pass each hidden unit, rather than always passing every unit through
+    one fixed nonlinearity), at 3*hidden_mult*d^2 params instead of 2*hidden_mult*d^2 - 50% more
+    for the same hidden_mult. Real SwiGLU usage (e.g. Llama) compensates by shrinking hidden_mult
+    to roughly 8/3 instead of 4 so a straight mlp->gated_mlp swap lands near param-neutral; this
+    project's frontend defaults new gated_mlp layers to hidden_mult=3 for the same reason (see
+    types.ts's defaultLayer), though the field is still freely editable.
+    """
 
-    def __init__(self, config):
+    def __init__(self, n_embd, hidden_mult, bias, dropout):
         super().__init__()
-        self.ln_1 = LayerNorm(config.n_embd, config.bias)
-        self.attn = CausalSelfAttention(config)
-        self.ln_2 = LayerNorm(config.n_embd, config.bias)
-        self.mlp = MLP(config)
+        hidden = hidden_mult * n_embd
+        self.gate_proj = nn.Linear(n_embd, hidden, bias=bias)
+        self.up_proj = nn.Linear(n_embd, hidden, bias=bias)
+        self.silu = nn.SiLU()
+        self.c_proj = nn.Linear(hidden, n_embd, bias=bias)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        # "Pre-norm residual": normalize *before* the sub-layer, then add the sub-layer's
-        # output back onto the un-normalized input (x = x + f(norm(x)), not x = norm(x + f(x))).
-        # The `x +` part is the actual residual/skip connection - it gives gradients a direct,
-        # unimpeded path backward through every block during backprop (autograd can route a
-        # gradient straight through a `+` to both of its inputs unchanged), which is what makes
-        # networks with many stacked blocks trainable at all; without it, gradients would have
-        # to flow through every LayerNorm/attention/MLP in sequence and tend to vanish.
-        x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x))
-        return x
+        return self.dropout(self.c_proj(self.silu(self.gate_proj(x)) * self.up_proj(x)))
+
+
+class CausalConv1d(nn.Module):
+    """1D convolution as a token-mixing sublayer: a fixed-window local mixing mechanism (like an
+    n-gram filter) instead of attention's global, data-dependent mixing - cheaper, but can't see
+    past its kernel width regardless of how far back the window could in principle reach.
+
+    depthwise=False (default, matches the original cost model): a full-channel conv - each of
+    the d output channels learns its own (kernel_size x d) filter over *every* input channel, so
+    it can mix across channels as well as across time, at kernel_size*d^2 params (nn.Conv1d's
+    groups=1).
+    depthwise=True: each channel gets its own independent kernel_size-length filter with zero
+    cross-channel mixing (nn.Conv1d's groups=n_embd) - kernel_size*d params, far cheaper, but a
+    strictly weaker sublayer in isolation since it genuinely cannot combine information across
+    channels at all (every other kind in this file can); the UI surfaces this tradeoff directly
+    rather than leaving it implicit.
+
+    Named self.c_proj (not self.conv) so this sublayer's one learnable projection participates
+    in GPT's residual-init-scaling convention the same way attention's/mlp's final linear does -
+    nn.init.normal_ doesn't care that this parameter's shape is a conv kernel rather than a plain
+    matrix, only the name is checked.
+    """
+
+    def __init__(self, n_embd, kernel_size, bias, dropout, depthwise=False):
+        super().__init__()
+        self.kernel_size = kernel_size
+        groups = n_embd if depthwise else 1
+        self.c_proj = nn.Conv1d(n_embd, n_embd, kernel_size, groups=groups, bias=bias)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # nn.Conv1d expects (B, C, T) (channels before time), the opposite of this model's
+        # (B, T, C) convention everywhere else - transpose in, transpose back out.
+        x_t = x.transpose(1, 2)
+        # Left-pad by kernel_size-1 (and only on the left) before a conv with padding=0: output
+        # position i then depends only on input positions [i-(kernel_size-1), i], which is
+        # exactly "causal" - no padding on the right means no future position ever leaks in.
+        x_t = F.pad(x_t, (self.kernel_size - 1, 0))
+        y = self.c_proj(x_t).transpose(1, 2)
+        return self.dropout(y)
+
+
+# ---------- layer-spec dispatch: kind string -> (builder, validator) ----------
+#
+# Mirrors the frontend's LAYER_KINDS/layerParamCount (types.ts) one-to-one: the same kind
+# strings, the same per-kind size fields. Adding a new kind here is "two new dict entries," not
+# a growing if/elif chain in GPTConfig.__post_init__ or GPT.__init__.
+
+
+def _build_attention(spec, config):
+    """Builds a CausalSelfAttention from one layer spec (kind "attention" or "local_attention").
+    The global config supplies n_embd/block_size/dropout/bias; the per-layer spec supplies
+    n_head and the optional n_kv_head/window_size - this is why the same builder backs both
+    layer kinds (see LAYER_BUILDERS below)."""
+    return CausalSelfAttention(
+        n_embd=config.n_embd, n_head=spec["n_head"], block_size=config.block_size,
+        dropout=config.dropout, bias=config.bias,
+        n_kv_head=spec.get("n_kv_head"), window_size=spec.get("window_size"),
+    )
+
+
+def _build_mlp(spec, config):
+    """Builds the plain feedforward sublayer for a "mlp" layer spec."""
+    return MLP(config.n_embd, spec["hidden_mult"], config.bias, config.dropout)
+
+
+def _build_gated_mlp(spec, config):
+    """Builds the SwiGLU-style feedforward sublayer for a "gated_mlp" layer spec."""
+    return GatedMLP(config.n_embd, spec["hidden_mult"], config.bias, config.dropout)
+
+
+def _build_conv1d(spec, config):
+    """Builds the 1D-convolution sublayer for a "conv1d" layer spec."""
+    return CausalConv1d(
+        config.n_embd, spec["kernel_size"], config.bias, config.dropout,
+        depthwise=spec.get("depthwise", False),
+    )
+
+
+LAYER_BUILDERS = {
+    "attention": _build_attention,
+    "local_attention": _build_attention,  # same class, window_size (absent vs. set) is the only difference
+    "mlp": _build_mlp,
+    "gated_mlp": _build_gated_mlp,
+    "conv1d": _build_conv1d,
+}
+
+
+def _validate_attention(spec, config):
+    """Called from GPTConfig.__post_init__ for every "attention"/"local_attention" layer spec.
+    Returns an error string (shown to the user as part of a ValueError) or None if the spec is
+    usable - catching a bad n_head/n_kv_head choice here, at config-construction time, rather
+    than letting it surface later as a confusing shape-mismatch deep inside forward()."""
+    n_head = spec.get("n_head")
+    if not n_head or config.n_embd % n_head != 0:
+        return f"n_embd ({config.n_embd}) must be divisible by n_head ({n_head})"
+    n_kv_head = spec.get("n_kv_head") or n_head
+    if n_head % n_kv_head != 0:
+        return f"n_head ({n_head}) must be divisible by n_kv_head ({n_kv_head})"
+    return None
+
+
+LAYER_VALIDATORS = {
+    "attention": _validate_attention,
+    "local_attention": _validate_attention,
+}
 
 
 class GPT(nn.Module):
+    """The generator model: a decoder-only transformer that predicts the next token at every
+    position, built from whatever ordered list of sublayers GPTConfig.layers describes.
+
+    How to use it:
+        cfg = GPTConfig(**sizing.PRESETS["nano"], vocab_size=tokenizer.vocab_size)
+        model = GPT(cfg)
+        logits, loss = model(input_ids, targets=next_token_ids)  # training: loss is not None
+        logits, _ = model(input_ids)                              # inference: no targets, no loss
+        generated_ids = model.generate(input_ids, max_new_tokens=50)
+    See train.py's train()/run_pretrain() for the actual training loop that calls this, and
+    generate()'s own docstring below for sampling.
+
+    Theory, end to end: an input token id is looked up in a learned embedding table (wte) and
+    combined with a learned "where am I in the sequence" embedding (wpe); the resulting vector
+    at each position is repeatedly transformed by the sublayer stack (attention lets positions
+    exchange information with each other; MLP/gated_mlp/conv1d each independently reshape a
+    single position's vector; see each sublayer class's own docstring for specifics); a final
+    LayerNorm then the tied lm_head projects each position's vector back out to a score per
+    vocabulary entry, which cross-entropy compares against the true next token during training.
+    Every sublayer is wrapped in a residual connection (PreNormResidual), which is what makes a
+    stack this deep trainable at all - see that class's docstring for why.
+    """
+
     def __init__(self, config: GPTConfig):
         super().__init__()
         self.config = config
 
-        # nn.ModuleDict is a dict that *also* registers every value as a submodule - PyTorch
-        # walks it when collecting .parameters(), when doing .to(device), when saving
-        # state_dict(), etc. A plain Python dict of modules would be invisible to all of that:
-        # its contents would just be silently un-trained, un-moved dead weight. Same story for
-        # nn.ModuleList just below vs. a plain Python list.
+        def build_entry(spec):
+            if spec["kind"] == "norm":
+                return StandaloneNorm(config.n_embd, config.bias, spec.get("variant", "layer"))
+            sublayer = LAYER_BUILDERS[spec["kind"]](spec, config)
+            return PreNormResidual(config.n_embd, config.bias, sublayer)
+
         self.transformer = nn.ModuleDict(
             dict(
-                # nn.Embedding(num_embeddings, dim) is a learned lookup table of shape
-                # (num_embeddings, dim): indexing it with integer token ids returns the
-                # corresponding rows, and because it's implemented as a differentiable gather
-                # (not a literal one-hot matmul, though mathematically equivalent), gradients
-                # flow back into exactly the rows that were looked up.
                 wte=nn.Embedding(config.vocab_size, config.n_embd),  # token embedding
                 wpe=nn.Embedding(config.block_size, config.n_embd),  # positional embedding
                 drop=nn.Dropout(config.dropout),
-                # nn.ModuleList(...) with a generator expression builds n_layer independently-
-                # initialized Block instances; "independently" matters - each has its own
-                # weights, this isn't the same Block applied n_layer times.
-                h=nn.ModuleList(Block(config) for _ in range(config.n_layer)),
+                h=nn.ModuleList(build_entry(spec) for spec in config.layers),
                 ln_f=LayerNorm(config.n_embd, config.bias),
             )
         )
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         # Weight tying: this doesn't copy wte's weight into lm_head, it makes both attributes
         # point at the exact same nn.Parameter tensor object. Any gradient computed via either
-        # usage (looking a token up in wte, or projecting to vocab logits via lm_head)
-        # accumulates into that one shared tensor. Justified both by a known quality
+        # usage accumulates into that one shared tensor - justified both by a known quality
         # improvement (Press & Wolf 2016) and, for this project's tight parameter budget, by
-        # halving the cost of the single largest pair of tensors in a small model
-        # (vocab_size * n_embd each).
-        self.transformer.wte.weight = self.lm_head.weight  # weight tying: halves the embedding cost
+        # halving the cost of the single largest pair of tensors in a small model.
+        self.transformer.wte.weight = self.lm_head.weight
 
-        # self.apply(fn) recurses into every submodule (depth-first) and calls fn(module) on
-        # each one - the standard PyTorch pattern for a custom initialization scheme, since it
-        # reaches every nn.Linear/nn.Embedding in the whole tree (including inside each Block)
-        # without this class needing to know how deep that tree is.
         self.apply(self._init_weights)
-        # GPT-2 trick: scale down c_proj's init further per layer, since each block adds a
-        # residual on top of all previous ones - without this, activation variance grows with depth.
-        # self.named_parameters() yields (name, Parameter) pairs where name is a dotted path
-        # through the module tree (e.g. "transformer.h.3.attn.c_proj.weight") - this is how a
-        # targeted re-init can find "every c_proj weight, in any block" without the GPT class
-        # holding direct references to each Block's internals.
+        # GPT-2 trick: scale down c_proj's init further per residual-adding sublayer, since each
+        # one adds a residual on top of all previous ones - without this, activation variance
+        # grows with depth. n_residual_layers counts only the sublayers that actually write back
+        # into the residual stream (every PreNormResidual - attention/local_attention/mlp/
+        # gated_mlp/conv1d, in any mix and order) - StandaloneNorm ("norm") layers contribute
+        # zero residual writes and are excluded, which is why this can't just be len(config.layers)
+        # or a leftover single "n_layer" field once the stack is heterogeneous.
+        n_residual_layers = sum(1 for spec in config.layers if spec["kind"] != "norm")
         for name, p in self.named_parameters():
             if name.endswith("c_proj.weight"):
-                # nn.init.normal_ ends in an underscore, PyTorch's convention for an in-place
-                # operation (mutates p's data directly and returns it, rather than returning a
-                # new tensor) - appropriate here since we're overwriting the default init
-                # _init_weights already applied a moment ago via self.apply().
-                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * config.n_layer))
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * max(1, n_residual_layers)))
 
     def _init_weights(self, module):
-        # Called once per submodule by self.apply() above. isinstance checks let one function
-        # apply different schemes to different layer types; LayerNorm is left at its
-        # already-correct default (weight=1, bias=0) by simply not matching either branch.
-        if isinstance(module, nn.Linear):
+        """Called once per submodule by self.apply() above: a small-std normal init for every
+        Linear/Conv1d/Embedding weight, zero for biases. isinstance checks let one function
+        apply different schemes to different layer types; LayerNorm/RMSNorm are left at their
+        already-correct defaults (weight=1, bias=0) by simply not matching either branch."""
+        if isinstance(module, (nn.Linear, nn.Conv1d)):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
@@ -303,30 +485,25 @@ class GPT(nn.Module):
         """Exact parameter count. non_embedding=True (the usual way these are reported)
         excludes the positional embedding, since the token embedding is tied to lm_head and
         so already counts as "the output layer" rather than pure input lookup."""
-        # self.parameters() recurses through every registered submodule (thanks to
-        # ModuleDict/ModuleList above actually registering their contents) and yields every
-        # nn.Parameter in the model, tied weights included only once since it's one object
-        # referenced twice, not two separate parameters. p.numel() is the element count of a
-        # single tensor (product of its shape), independent of dtype.
         n = sum(p.numel() for p in self.parameters())
         if non_embedding:
             n -= self.transformer.wpe.weight.numel()
         return n
 
     def forward(self, idx, targets=None):
-        # idx: (B, T) integer token ids. Every tensor carries a .device attribute (cpu, cuda:0,
-        # ...); reading it off the input here - rather than hardcoding "cpu" or relying on some
-        # global default - is what lets this same forward() run unmodified whether the whole
-        # model and batch were moved to a GPU or not.
+        """idx: (B, T) integer token ids. targets: (B, T) integer token ids (idx shifted one
+        position right), or None at inference time when there's nothing to grade against.
+
+        Returns (logits, loss): logits is always (B, T, vocab_size) - a score per possible next
+        token, at every position, regardless of whether targets was given. loss is None unless
+        targets is given; the function never computes a loss unasked, which is what lets the
+        exact same forward() serve both training (called with targets) and generation (called
+        without, see generate() below) without a separate "inference mode" code path.
+        """
         device = idx.device
         b, t = idx.size()
         if t > self.config.block_size:
             raise ValueError(f"sequence length {t} exceeds block_size {self.config.block_size}")
-        # New tensors created from scratch (torch.arange, torch.zeros, torch.randn, ...) default
-        # to CPU regardless of where the rest of the model lives - device placement is never
-        # inferred automatically in PyTorch, which is why device=device is passed explicitly
-        # here. Forgetting it is one of the most common "works on CPU, crashes on GPU with a
-        # device-mismatch error" bugs.
         pos = torch.arange(0, t, dtype=torch.long, device=device)
 
         tok_emb = self.transformer.wte(idx)  # (B, T, C): what each token is
@@ -335,19 +512,16 @@ class GPT(nn.Module):
         # treats the missing leading batch dimension on pos_emb as size 1 and repeats it across
         # all B batch elements, without actually allocating B copies in memory.
         x = self.transformer.drop(tok_emb + pos_emb)
-        for block in self.transformer.h:
-            x = block(x)
+        for layer in self.transformer.h:
+            x = layer(x)
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)  # (B, T, vocab_size): a score per possible next token, per position
 
         loss = None
         if targets is not None:
             # F.cross_entropy expects (N, num_classes) predictions and (N,) integer labels, so
-            # the (B, T, vocab_size) logits and (B, T) targets both get flattened with .view()
-            # to merge batch and time into one dimension of B*T independent predictions - cross
-            # entropy itself doesn't care that those B*T positions came from a sequence at all.
-            # It internally does log_softmax + negative-log-likelihood in one numerically
-            # stable op rather than chaining F.softmax then F.nll_loss separately.
+            # the (B, T, vocab_size) logits and (B, T) targets both get flattened with .view() to
+            # merge batch and time into one dimension of B*T independent next-token predictions.
             # ignore_index=-100 is the SFT loss mask: positions set to -100 (the prompt span)
             # contribute no gradient, so the model is only graded on generating the answer.
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
@@ -355,38 +529,37 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
-        """Autoregressive sampling: repeatedly predict the next token and append it.
+        """Autoregressive sampling: repeatedly predict the next token and append it, one token
+        at a time, feeding the growing sequence back in as context for the next prediction.
 
-        @torch.no_grad() disables autograd's bookkeeping (building the computation graph that
-        .backward() would later walk) for this entire function. Generation never calls
-        .backward(), so that bookkeeping would be pure waste - extra memory held for gradients
-        that are never computed, for potentially many sequential forward passes in this loop.
+        idx: (B, T0) integer token ids to continue from (the "prompt"). Returns (B, T0 +
+        max_new_tokens). temperature scales the logits before softmax - below 1.0 sharpens the
+        distribution toward the model's top choices (less random), above 1.0 flattens it (more
+        random); top_k, if given, restricts sampling to only the k highest-probability tokens at
+        each step, zeroing out the rest. @torch.no_grad() disables autograd's bookkeeping (the
+        computation graph .backward() would otherwise walk) for this whole function - generation
+        never calls .backward(), so building that graph across many sequential forward passes
+        would be pure wasted memory.
         """
         for _ in range(max_new_tokens):
             # Once the running sequence is longer than block_size, the positional embedding
             # table (sized exactly block_size) has no entry for later positions - so only the
             # most recent block_size tokens are fed in, a sliding context window.
             idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size :]
-            logits, _ = self(idx_cond)  # calling self(...) invokes forward() via nn.Module.__call__
-            # Only the *last* position's logits predict the next token; dividing by temperature
-            # before softmax sharpens (temperature < 1) or flattens (temperature > 1) the
-            # resulting distribution - higher temperature means more randomness in sampling.
+            logits, _ = self(idx_cond)
+            # Only the *last* position's logits predict the next token.
             logits = logits[:, -1, :] / temperature
             if top_k is not None:
-                # torch.topk returns the k largest values (and their indices, unused here) per
-                # row. v[:, [-1]] (note the list, not a bare -1) keeps the result 2D - shape
-                # (B, 1) instead of (B,) - so it broadcasts correctly against the full (B,
-                # vocab_size) logits in the comparison below. Anything below the k-th largest
-                # value gets set to -inf, so softmax assigns it exactly zero probability: this is
-                # "top-k filtering," restricting sampling to only the k most likely next tokens.
+                # torch.topk's v[:, [-1]] (a list, not a bare -1) keeps the result 2D - (B, 1) -
+                # so it broadcasts against the full (B, vocab_size) logits in the comparison
+                # below. Anything below the k-th largest value gets set to -inf, so softmax
+                # assigns it exactly zero probability: "top-k filtering."
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float("inf")
             probs = F.softmax(logits, dim=-1)  # (B, vocab_size) probability distribution per sequence
-            # torch.multinomial draws num_samples indices per row according to that row's
-            # probabilities - this is the actual "randomness" in generation; argmax would
-            # instead always pick the single most likely token (greedy decoding).
+            # torch.multinomial draws one index per row according to that row's probabilities -
+            # this is the actual randomness in generation; argmax would instead always pick the
+            # single most likely token (greedy decoding, equivalent to temperature -> 0).
             idx_next = torch.multinomial(probs, num_samples=1)  # (B, 1)
-            # torch.cat appends the new token onto the running sequence along dim=1 (the time
-            # axis), so next loop iteration's forward() sees it as part of the context.
-            idx = torch.cat((idx, idx_next), dim=1)
+            idx = torch.cat((idx, idx_next), dim=1)  # append along the time axis for the next iteration
         return idx

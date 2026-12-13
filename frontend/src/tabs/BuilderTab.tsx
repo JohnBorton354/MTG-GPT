@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { ReactFlow, Background, Controls, type Edge } from "@xyflow/react";
+import { ReactFlow, Background, Controls } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import BlockNode, { type BlockNode as BlockNodeType } from "../builder/BlockNode";
+import BlockNode from "../builder/BlockNode";
+import { archDiagram } from "../builder/archDiagram";
 import {
   ARCH_PRESETS,
   LAYER_KINDS,
@@ -30,63 +31,64 @@ const GLOBAL_FIELDS = [
   ["vocabSize", "Vocab size"],
 ] as const;
 
-// A diagram node per layer in sequence, so a heterogeneous stack is visibly heterogeneous
-// rather than collapsed into one "Block x N" node.
-function archDiagram(cfg: ArchConfig): { nodes: BlockNodeType[]; edges: Edge[] } {
-  const nodes: BlockNodeType[] = [
-    {
-      id: "embed",
-      type: "block",
-      position: { x: 0, y: 60 },
-      data: { label: "Token + Positional Embedding", kind: "embedding", detail: `vocab ${cfg.vocabSize} x d${cfg.nEmbd}` },
-    },
-    ...cfg.layers.map((layer, i) => {
-      const info = layerKindInfo(layer.kind);
-      const sizeDetail =
-        layer.kind === "attention"
-          ? `${layer.nHead} heads`
-          : layer.kind === "mlp"
-          ? `${layer.hiddenMult}x hidden`
-          : layer.kind === "conv1d"
-          ? `kernel ${layer.kernelSize}`
-          : "scale+bias only";
-      return {
-        id: layer.id,
-        type: "block",
-        position: { x: 280 + i * 220, y: 60 },
-        data: {
-          label: `${info.label} #${i + 1}`,
-          kind: layer.kind,
-          detail: `${sizeDetail} · ~${formatParamCount(layerParamCount(layer, cfg.nEmbd))}`,
-        },
-      };
-    }),
-    {
-      id: "head",
-      type: "block",
-      position: { x: 280 + cfg.layers.length * 220, y: 60 },
-      data: { label: "LM Head (tied embedding)", kind: "head" },
-    },
-  ];
-  const chain = ["embed", ...cfg.layers.map((l) => l.id), "head"];
-  const edges: Edge[] = chain.slice(0, -1).map((source, i) => ({ id: `e${i}`, source, target: chain[i + 1] }));
-  return { nodes, edges };
-}
+// Recommended combinations, shown in the Layer guide card below. Each per-kind purpose
+// explanation already lives in LAYER_KINDS (types.ts) - this is specifically about how kinds
+// combine, which doesn't fit any one kind's own description.
+const RECOMMENDED_COMBOS = [
+  "Attention + MLP (the standard block) — reliable default, scales predictably.",
+  "Conv1d + attention — local pattern detection feeding global reasoning; cheaper than pure attention at the same depth.",
+  "Local + (occasional) global attention — cheap long-range mixing most of the time, full attention periodically for genuinely long-range reasoning (the pattern behind models like Mistral; see the \"Modern Mix\" preset).",
+  "Gated MLP in place of MLP — more expressive feedforward per parameter at matched hidden_mult defaults; raise hidden_mult further only with the 50% extra cost in mind.",
+  "RMSNorm in place of LayerNorm — slightly cheaper, used in most modern LLMs; functionally close to LayerNorm at this project's scale.",
+  "Grouped-query attention (fewer KV heads than heads) — reduces attention's K/V parameter cost; its usual payoff (smaller inference KV-cache) isn't realized here since generation doesn't use a KV-cache yet — included for the parameter-sharing tradeoff itself.",
+];
 
 function LayerSizeInput({ layer, nEmbd, onChange }: { layer: LayerBlock; nEmbd: number; onChange: (patch: Partial<LayerBlock>) => void }) {
   if (layer.kind === "attention") {
     return (
-      <input
-        type="number"
-        min={1}
-        value={layer.nHead}
-        onChange={(e) => onChange({ nHead: Number(e.target.value) } as Partial<LayerBlock>)}
-        title="Attention heads"
-        style={{ width: "4rem" }}
-      />
+      <span style={{ display: "flex", gap: "0.3rem" }}>
+        <input
+          type="number"
+          min={1}
+          value={layer.nHead}
+          onChange={(e) => onChange({ nHead: Number(e.target.value) } as Partial<LayerBlock>)}
+          title="Attention heads"
+          style={{ width: "3.2rem" }}
+        />
+        <input
+          type="number"
+          min={1}
+          value={layer.nKvHead ?? layer.nHead}
+          onChange={(e) => onChange({ nKvHead: Number(e.target.value) } as Partial<LayerBlock>)}
+          title="KV heads (grouped-query attention; equal to Attention heads = standard multi-head attention)"
+          style={{ width: "3.2rem" }}
+        />
+      </span>
     );
   }
-  if (layer.kind === "mlp") {
+  if (layer.kind === "local_attention") {
+    return (
+      <span style={{ display: "flex", gap: "0.3rem" }}>
+        <input
+          type="number"
+          min={1}
+          value={layer.nHead}
+          onChange={(e) => onChange({ nHead: Number(e.target.value) } as Partial<LayerBlock>)}
+          title="Attention heads"
+          style={{ width: "3.2rem" }}
+        />
+        <input
+          type="number"
+          min={1}
+          value={layer.windowSize}
+          onChange={(e) => onChange({ windowSize: Number(e.target.value) } as Partial<LayerBlock>)}
+          title="Window size (how many recent positions each token can attend to)"
+          style={{ width: "3.2rem" }}
+        />
+      </span>
+    );
+  }
+  if (layer.kind === "mlp" || layer.kind === "gated_mlp") {
     return (
       <input
         type="number"
@@ -100,17 +102,42 @@ function LayerSizeInput({ layer, nEmbd, onChange }: { layer: LayerBlock; nEmbd: 
   }
   if (layer.kind === "conv1d") {
     return (
-      <input
-        type="number"
-        min={1}
-        value={layer.kernelSize}
-        onChange={(e) => onChange({ kernelSize: Number(e.target.value) } as Partial<LayerBlock>)}
-        title="Kernel size"
-        style={{ width: "4rem" }}
-      />
+      <span style={{ display: "flex", gap: "0.3rem", alignItems: "center" }}>
+        <input
+          type="number"
+          min={1}
+          value={layer.kernelSize}
+          onChange={(e) => onChange({ kernelSize: Number(e.target.value) } as Partial<LayerBlock>)}
+          title="Kernel size"
+          style={{ width: "3.2rem" }}
+        />
+        <label
+          className="secondary-text"
+          style={{ display: "flex", alignItems: "center", gap: "0.15rem", fontSize: "0.68rem" }}
+          title="Depthwise: one filter per channel, cheaper, but can't mix information across channels"
+        >
+          <input
+            type="checkbox"
+            checked={layer.depthwise ?? false}
+            onChange={(e) => onChange({ depthwise: e.target.checked } as Partial<LayerBlock>)}
+          />
+          DW
+        </label>
+      </span>
     );
   }
-  return <span className="muted" style={{ fontSize: "0.72rem" }}>d{nEmbd} only</span>;
+  // norm
+  return (
+    <select
+      value={layer.variant ?? "layer"}
+      onChange={(e) => onChange({ variant: e.target.value as "layer" | "rms" } as Partial<LayerBlock>)}
+      title={`d${nEmbd} - scale only (RMSNorm) or scale+bias (LayerNorm)`}
+      style={{ width: "5.5rem", fontSize: "0.76rem" }}
+    >
+      <option value="layer">LayerNorm</option>
+      <option value="rms">RMSNorm</option>
+    </select>
+  );
 }
 
 export default function BuilderTab() {
@@ -119,6 +146,7 @@ export default function BuilderTab() {
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState<Purpose>(MODEL_PURPOSES[0]);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
   const addModel = useAppStore((s) => s.addModel);
 
   const paramCount = useMemo(() => estimateParamCount(cfg), [cfg]);
@@ -217,6 +245,35 @@ export default function BuilderTab() {
             below — biases omitted.
           </p>
         </div>
+
+        <div className="card" style={{ marginTop: "0.5rem" }}>
+          <p
+            className="panel-title"
+            style={{ marginBottom: guideOpen ? "0.4rem" : 0, cursor: "pointer", userSelect: "none" }}
+            onClick={() => setGuideOpen((o) => !o)}
+          >
+            Layer guide {guideOpen ? "▲" : "▼"}
+          </p>
+          {guideOpen && (
+            <>
+              <ul className="secondary-text" style={{ fontSize: "0.76rem", margin: 0, paddingLeft: "1.1rem" }}>
+                {LAYER_KINDS.map((k) => (
+                  <li key={k.id} style={{ marginBottom: "0.4rem" }}>
+                    <strong style={{ color: k.color }}>{k.label}:</strong> {k.description}
+                  </li>
+                ))}
+              </ul>
+              <p className="muted" style={{ fontSize: "0.76rem", marginTop: "0.5rem", marginBottom: "0.2rem" }}>
+                Recommended combinations:
+              </p>
+              <ul className="secondary-text" style={{ fontSize: "0.76rem", margin: 0, paddingLeft: "1.1rem" }}>
+                {RECOMMENDED_COMBOS.map((c) => (
+                  <li key={c} style={{ marginBottom: "0.3rem" }}>{c}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
       </div>
 
       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "0.6rem", minWidth: 0 }}>
@@ -284,7 +341,7 @@ export default function BuilderTab() {
                     }}
                   >
                     <span className="muted" style={{ width: "1.2rem" }}>{i + 1}</span>
-                    <span style={{ fontWeight: 600, width: "3.2rem" }}>{info.shortLabel}</span>
+                    <span style={{ fontWeight: 600, width: "4.4rem", fontSize: "0.76rem" }}>{info.shortLabel}</span>
                     <LayerSizeInput layer={layer} nEmbd={cfg.nEmbd} onChange={(patch) => updateLayer(layer.id, patch)} />
                     <span className="muted" style={{ marginLeft: "auto", fontSize: "0.76rem" }}>
                       ~{formatParamCount(layerParamCount(layer, cfg.nEmbd))}

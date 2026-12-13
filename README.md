@@ -65,7 +65,11 @@ Decklists accept plain `4 Card Name`, `1x Card`, Arena/Moxfield exports with
 ## Frontend / model workbench
 
 A React + TypeScript app (model builder, training viz, chat, benchmark comparison — see
-`PLAN.md`) backed by a thin FastAPI layer over `retrieve.py`.
+`PLAN.md`) backed by a thin FastAPI layer over `retrieve.py`. The Build Model tab's architecture
+designer and the Training tab's PyTorch pretraining are both real: any layer stack it can
+construct (attention/local-attention/mlp/gated-mlp/conv1d/norm, including grouped-query
+attention and RMSNorm) trains for real via `/api/train`, with live loss/LR/grad-norm charts, a
+live sample-generation feed, and a live per-layer activation diagram alongside it.
 
 ```bash
 uvicorn mtg_rag.api:app --reload --port 8000     # backend, needs ES up + ingested (see above)
@@ -102,7 +106,11 @@ pytest -q     # offline: parser, keyword extraction, deck checks, retrieval flow
 | `mtg_rag/ask.py` | Prompt/context assembly + `answer()`; no hosted LLM |
 | `mtg_rag/cli.py` | `python -m mtg_rag` — unified data/train/use CLI |
 | `mtg_rag/ingest_*.py` | Index builders |
-| `mtg_rag/api.py` | FastAPI layer for the frontend (thin wrapper over `retrieve.py`) |
+| `mtg_rag/models/gpt.py` | Decoder-only transformer built from an arbitrary heterogeneous layer stack (attention/local-attention/mlp/gated-mlp/conv1d/norm) |
+| `mtg_rag/models/sizing.py` | Param-count estimation mirroring the frontend's formulas; expands the 4 named presets into an explicit layer list |
+| `mtg_rag/train.py` | Real PyTorch pretraining loop: AdamW + warmup/cosine LR, live sample generation, per-layer activation snapshots |
+| `mtg_rag/train_service.py` | Background-thread training orchestration backing `/api/train/*` |
+| `mtg_rag/api.py` | FastAPI layer for the frontend (thin wrapper over `retrieve.py` + `train_service.py`) |
 
 ## Next steps worth doing
 

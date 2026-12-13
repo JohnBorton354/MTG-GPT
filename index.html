@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG-GPT — self-trained MTG rules &amp; deck-building assistant</title>
+<meta name="description" content="A self-trained Magic: The Gathering rules and deck-building assistant built on Elasticsearch hybrid retrieval and from-scratch PyTorch models — no hosted LLM, ever.">
+<style>
+  :root {
+    --surface-1: #fcfcfb;
+    --surface-2: #f9f9f7;
+    --surface-3: #ffffff;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #898781;
+    --gridline: #e1e0d9;
+    --baseline: #c3c2b7;
+    --border: rgba(11, 11, 11, 0.1);
+    --shadow: 0 1px 2px rgba(11, 11, 11, 0.06);
+
+    --blue: #2a78d6;
+    --aqua: #1baf7a;
+    --yellow: #eda100;
+    --green: #008300;
+    --violet: #4a3aa7;
+    --red: #e34948;
+    --magenta: #e87ba4;
+    --orange: #eb6834;
+  }
+  :root[data-theme="dark"] {
+    --surface-1: #1a1a19;
+    --surface-2: #0d0d0d;
+    --surface-3: #212120;
+    --text-primary: #ffffff;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --gridline: #2c2c2a;
+    --baseline: #383835;
+    --border: rgba(255, 255, 255, 0.1);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+    --blue: #3987e5;
+    --aqua: #199e70;
+    --yellow: #c98500;
+    --green: #16a34a;
+    --violet: #9085e9;
+    --red: #e66767;
+    --magenta: #d55181;
+    --orange: #d95926;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --surface-1: #1a1a19;
+      --surface-2: #0d0d0d;
+      --surface-3: #212120;
+      --text-primary: #ffffff;
+      --text-secondary: #c3c2b7;
+      --text-muted: #898781;
+      --gridline: #2c2c2a;
+      --baseline: #383835;
+      --border: rgba(255, 255, 255, 0.1);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+
+      --blue: #3987e5;
+      --aqua: #199e70;
+      --yellow: #c98500;
+      --green: #16a34a;
+      --violet: #9085e9;
+      --red: #e66767;
+      --magenta: #d55181;
+      --orange: #d95926;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 4.5rem; }
+  body {
+    margin: 0;
+    background: var(--surface-2);
+    color: var(--text-primary);
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    line-height: 1.55;
+    overflow-x: hidden; /* a wide pre/table scrolls internally; this just stops the whole page from doing it too */
+  }
+  main { max-width: 64rem; margin: 0 auto; padding: 0 1.25rem 4rem; }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.86em;
+  }
+  code {
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0.1em 0.4em;
+  }
+  pre {
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.9rem 1rem;
+    overflow-x: auto;
+  }
+  pre code { background: none; border: none; padding: 0; }
+  a { color: var(--blue); }
+  h1, h2, h3 { line-height: 1.2; }
+  h2 { font-size: 1.5rem; margin: 0 0 0.9rem; }
+  h3 { font-size: 1.1rem; margin: 1.5rem 0 0.5rem; }
+  p { margin: 0 0 0.9rem; }
+  .muted { color: var(--text-muted); }
+  .secondary { color: var(--text-secondary); }
+
+  /* ---------- top bar ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; gap: 1.25rem;
+    padding: 0.75rem 1.25rem;
+    background: var(--surface-1);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(6px);
+  }
+  .topbar .brand { font-weight: 700; white-space: nowrap; }
+  .topbar nav { display: flex; gap: 1rem; flex-wrap: wrap; font-size: 0.88rem; overflow-x: auto; }
+  .topbar nav a { color: var(--text-secondary); text-decoration: none; white-space: nowrap; }
+  .topbar nav a:hover { color: var(--text-primary); }
+  .theme-toggle {
+    margin-left: auto;
+    border: 1px solid var(--baseline);
+    background: none;
+    color: var(--text-primary);
+    border-radius: 6px;
+    padding: 0.3rem 0.6rem;
+    font-size: 0.82rem;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  /* ---------- hero ---------- */
+  .hero { padding: 3rem 0 2rem; }
+  .hero h1 { font-size: 2.1rem; margin: 0 0 0.5rem; }
+  .hero .tagline { font-size: 1.1rem; color: var(--text-secondary); max-width: 42rem; }
+  .badges { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1.1rem 0 1.4rem; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 0.35rem;
+    font-size: 0.76rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.02em;
+    padding: 0.25rem 0.6rem; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--text-secondary);
+  }
+  .badge .dot { width: 7px; height: 7px; border-radius: 50%; }
+  .hero-links { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+  .hero-links a {
+    text-decoration: none; font-size: 0.88rem; font-weight: 600;
+    padding: 0.5rem 0.9rem; border-radius: 6px; border: 1px solid var(--baseline);
+    color: var(--text-primary);
+  }
+  .hero-links a.primary { background: var(--blue); border-color: var(--blue); color: white; }
+
+  /* ---------- section shell ---------- */
+  section { padding: 2.6rem 0; border-top: 1px solid var(--border); }
+  section:first-of-type { border-top: none; }
+  .eyebrow {
+    font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--text-muted); margin-bottom: 0.35rem;
+  }
+
+  /* ---------- capability grid ---------- */
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr)); gap: 0.9rem; }
+  .card {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    padding: 1.1rem 1.2rem; box-shadow: var(--shadow);
+  }
+  .card .icon { font-size: 1.3rem; }
+  .card h3 { margin: 0.5rem 0 0.35rem; font-size: 1rem; }
+  .card p { margin: 0; font-size: 0.88rem; color: var(--text-secondary); }
+  .card .tag {
+    display: inline-block; font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.03em; padding: 0.1rem 0.45rem; border-radius: 4px; margin-bottom: 0.5rem;
+  }
+  .tag.algo { background: rgba(42,120,214,0.12); color: var(--blue); }
+  .tag.model { background: rgba(74,58,167,0.12); color: var(--violet); }
+  .tag.ui { background: rgba(27,175,122,0.12); color: var(--aqua); }
+
+  /* ---------- pipeline ---------- */
+  .pipeline {
+    display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: stretch; margin: 1rem 0;
+  }
+  .pipeline .step {
+    flex: 1 1 9rem; background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 8px; padding: 0.7rem 0.8rem; font-size: 0.82rem; position: relative;
+  }
+  .pipeline .step b { display: block; font-size: 0.85rem; margin-bottom: 0.2rem; }
+  .pipeline .arrow { align-self: center; color: var(--text-muted); font-size: 1.1rem; }
+
+  /* ---------- tables ---------- */
+  .table-wrap { overflow-x: auto; margin: 0.75rem 0 1.25rem; }
+  table { width: 100%; min-width: 28rem; border-collapse: collapse; font-size: 0.86rem; margin: 0; }
+  th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--gridline); vertical-align: top; }
+  th { color: var(--text-muted); font-weight: 600; font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.03em; }
+  tr:last-child td { border-bottom: none; }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+
+  /* ---------- steps ---------- */
+  ol.steps { padding-left: 1.3rem; }
+  ol.steps li { margin-bottom: 0.9rem; }
+  ol.steps li p { margin: 0.3rem 0 0.4rem; }
+
+  /* ---------- roadmap ---------- */
+  .roadmap-col h3 {
+    display: flex; align-items: center; gap: 0.5rem; margin-top: 0;
+  }
+  .roadmap-col h3 .dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .roadmap-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.5rem; }
+  .roadmap-col ul { padding-left: 1.1rem; margin: 0; }
+  .roadmap-col li { margin-bottom: 0.7rem; font-size: 0.89rem; color: var(--text-secondary); }
+  .roadmap-col li b { color: var(--text-primary); }
+
+  details { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 0.7rem 1rem; margin-bottom: 0.6rem; }
+  summary { cursor: pointer; font-weight: 600; font-size: 0.92rem; }
+  details p, details ul { margin-top: 0.6rem; }
+  details[open] summary { margin-bottom: 0.2rem; }
+
+  footer { padding: 2rem 0 3rem; color: var(--text-muted); font-size: 0.82rem; }
+
+  @media (max-width: 40rem) {
+    .topbar nav { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span class="brand">MTG-GPT</span>
+  <nav>
+    <a href="#capabilities">Capabilities</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#tuning">Architecture &amp; tuning</a>
+    <a href="#roadmap">Roadmap</a>
+  </nav>
+  <button class="theme-toggle" id="themeToggle" type="button">🌓 Theme</button>
+</div>
+
+<main>
+
+  <section class="hero">
+    <h1>MTG-GPT</h1>
+    <p class="tagline">
+      A Magic: The Gathering rules and deck-building assistant, answered by hybrid Elasticsearch
+      retrieval and <strong>self-trained PyTorch models — never a hosted LLM</strong>. Built as a
+      hands-on learning project in retrieval-augmented search, from-scratch transformer training,
+      and GPU training mechanics.
+    </p>
+    <div class="badges">
+      <span class="badge"><span class="dot" style="background:var(--red)"></span>No hosted LLM, ever</span>
+      <span class="badge"><span class="dot" style="background:var(--violet)"></span>Self-trained, 1M–50M params</span>
+      <span class="badge"><span class="dot" style="background:var(--blue)"></span>Elasticsearch hybrid RAG</span>
+      <span class="badge"><span class="dot" style="background:var(--aqua)"></span>Commander / EDH focused</span>
+    </div>
+    <div class="hero-links">
+      <a class="primary" href="#quickstart">Get started</a>
+      <a href="#capabilities">What it does</a>
+      <a href="#tuning">Tune it for your hardware</a>
+      <a href="#roadmap">Roadmap</a>
+    </div>
+  </section>
+
+  <section id="capabilities">
+    <div class="eyebrow">Capabilities</div>
+    <h2>What it does</h2>
+    <p class="secondary">
+      Every question is routed to one of five purposes. Three are deterministic retrieval
+      algorithms with no model in the loop; two are reserved for self-trained generative models,
+      and plainly say so if none has been trained yet — there is no hosted-API fallback anywhere
+      in the default or opt-in path.
+    </p>
+    <div class="grid">
+      <div class="card">
+        <span class="tag algo">Algorithm</span>
+        <h3>📜 Official rule lookup</h3>
+        <p>Hybrid BM25 + kNN retrieval (client-side reciprocal rank fusion) over the full Comprehensive Rules and glossary. Cites rule numbers directly.</p>
+      </div>
+      <div class="card">
+        <span class="tag algo">Algorithm</span>
+        <h3>🃏 Card info &amp; legality</h3>
+        <p>Exact / front-face / short-name / fuzzy card lookup, plus legal / banned / restricted status per format.</p>
+      </div>
+      <div class="card">
+        <span class="tag algo">Algorithm</span>
+        <h3>⚖️ Card rulings</h3>
+        <p>Returns the official rulings text attached to a specific card — a deterministic lookup, no generation needed.</p>
+      </div>
+      <div class="card">
+        <span class="tag algo">Algorithm</span>
+        <h3>🧮 Deck legality</h3>
+        <p>Decklist parsing (plain, Arena/Moxfield exports) and format legality checks — size, copy limits, color identity. Commander/EDH only for now.</p>
+      </div>
+      <div class="card">
+        <span class="tag ui">Router</span>
+        <h3>🧭 Query router</h3>
+        <p>A shared heuristic classifier (<code>route.py</code>) scores every query against the 5 purposes above and dispatches it — one implementation shared by the CLI and the API.</p>
+      </div>
+      <div class="card">
+        <span class="tag model">Self-trained</span>
+        <h3>🧠 Generative model (GPT)</h3>
+        <p>A from-scratch decoder-only transformer, pretrained by next-token prediction on this project's own rules + card corpus. nano → large presets, real PyTorch training, no pretrained weights.</p>
+      </div>
+      <div class="card">
+        <span class="tag model">Self-trained</span>
+        <h3>🧲 Embedding model (encoder)</h3>
+        <p>A from-scratch bidirectional encoder, trained contrastively (InfoNCE) to embed a card/rule name against its own body text — a second, independent learning exercise alongside the generator.</p>
+      </div>
+      <div class="card">
+        <span class="tag ui">Workbench</span>
+        <h3>🛠️ Model workbench (frontend)</h3>
+        <p>Design a transformer layer-by-layer (attention / MLP / conv1d / norm), train several versions of it with different strategies, and compare their scores side by side.</p>
+      </div>
+    </div>
+
+    <h3>How a question flows</h3>
+    <div class="pipeline">
+      <div class="step"><b>1. Extract hints</b>rule ids, section numbers, <code>[[Card Names]]</code>, glossary terms, format</div>
+      <div class="arrow">→</div>
+      <div class="step"><b>2. Hybrid search</b>BM25 + kNN in parallel, fused client-side with RRF</div>
+      <div class="arrow">→</div>
+      <div class="step"><b>3. Route</b>classifier picks one of the 5 purposes above</div>
+      <div class="arrow">→</div>
+      <div class="step"><b>4. Answer</b>retrieval context directly, or a trained local model if one exists for that purpose</div>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <div class="eyebrow">Quickstart</div>
+    <h2>How to use it</h2>
+
+    <ol class="steps">
+      <li>
+        <strong>Environment.</strong>
+        <p>Python for the backend, Docker for Elasticsearch, Node only if you want the frontend.</p>
+        <pre><code>python -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install -r requirements.txt
+pip install torch               # pick the CUDA/CPU build for your machine: pytorch.org/get-started
+docker compose up -d             # Elasticsearch on :9200 (add --profile kibana for Kibana)</code></pre>
+      </li>
+      <li>
+        <strong>Ingest the data</strong> (builds the two indices; required before asking anything).
+        <pre><code>python -m mtg_rag.ingest_rules --file "data/MagicCompRules YYYYMMDD.txt" --recreate
+python -m mtg_rag.ingest_cards --recreate              # ~30k cards + rulings, embeds vectors (slow on CPU)
+python -m mtg_rag.ingest_cards --recreate --no-vectors # keyword-only, fast, no embedding model needed</code></pre>
+      </li>
+      <li>
+        <strong>Ask a question.</strong>
+        <pre><code>python -m mtg_rag use "Does [[Questing Beast]] deathtouch + trample let me assign 1 damage per blocker?"
+python -m mtg_rag use --deck examples/atraxa.txt "Is this legal? What should I cut?"
+python -m mtg_rag                 # no args: numbered menu over data / train / use</code></pre>
+      </li>
+      <li>
+        <strong>Train a model</strong> once you want generation instead of "no trained model yet."
+        <pre><code>python -m mtg_rag train --tier nano --steps 200 --source both        # GPT decoder
+python -m mtg_rag train-embed --tier nano --steps 200 --source both   # contrastive encoder
+python -m mtg_rag train --tier nano --dry-run                        # param-count preview, no training</code></pre>
+      </li>
+      <li>
+        <strong>Optional: the model workbench frontend.</strong>
+        <p>One-shot script (Elasticsearch + FastAPI + Vite, opens your browser):</p>
+        <pre><code>pwsh -ExecutionPolicy Bypass -File scripts/start.ps1   # use pwsh, not legacy powershell.exe
+pwsh -ExecutionPolicy Bypass -File scripts/stop.ps1</code></pre>
+        <p>...or run each piece by hand:</p>
+        <pre><code>uvicorn mtg_rag.api:app --reload --port 8000     # backend, needs ES up + ingested
+cd frontend &amp;&amp; npm install &amp;&amp; npm run dev        # http://localhost:5173</code></pre>
+        <p class="secondary">Tabs: <b>Data</b> (browse/search) · <b>Build Model</b> (design a layer-by-layer architecture) · <b>Models</b> · <b>Training</b> (real backend runs for nano/small/medium/large) · <b>Chat</b> · <b>Compare</b> (benchmark multiple trained versions) · <b>Help</b> (in-app glossary of all of this).</p>
+      </li>
+      <li>
+        <strong>Run the tests</strong> — fully offline, no Elasticsearch or GPU required.
+        <pre><code>pytest -q</code></pre>
+      </li>
+    </ol>
+  </section>
+
+  <section id="tuning">
+    <div class="eyebrow">Architecture &amp; tuning</div>
+    <h2>Setting it up for the best results</h2>
+    <p class="secondary">
+      Everything here trains from scratch on your own hardware — there are no pretrained weights
+      to download for the generator or the encoder. What you get out of it is a direct function
+      of compute, data, and the choices below.
+    </p>
+
+    <h3>Hardware</h3>
+    <p>
+      CPU is enough for <code>nano</code>-tier smoke tests and for exercising every code path
+      (data pipeline, training loop, registry). A CUDA GPU is strongly recommended for anything
+      past that: <code>small</code>/<code>medium</code>/<code>large</code> presets, more than a
+      couple hundred steps, or batch sizes large enough to give the contrastive encoder a useful
+      number of in-batch negatives. The training loop auto-selects <code>bfloat16</code> mixed
+      precision when CUDA supports it (falling back to <code>float16</code> + a gradient scaler
+      otherwise, and full precision on CPU) — no flags to set.
+    </p>
+
+    <h3>Elasticsearch</h3>
+    <div class="table-wrap">
+    <table>
+      <tr><th>Knob</th><th>Where</th><th>Guidance</th></tr>
+      <tr><td><code>ES_JAVA_OPTS</code></td><td><code>docker-compose.yml</code></td><td>Default is <code>-Xms1g -Xmx1g</code> — raise it if ingesting the full ~30k-card index with vectors feels slow.</td></tr>
+      <tr><td><code>--no-vectors</code></td><td><code>ingest_cards</code></td><td>Keyword-only ingest in seconds, no embedding model needed — use it for fast iteration on parsing/retrieval logic, then re-ingest with vectors for real hybrid search quality.</td></tr>
+      <tr><td><code>EMBED_MODEL</code> / <code>EMBED_DIMS</code></td><td><code>config.py</code></td><td>Defaults to <code>bge-small-en-v1.5</code> (384-dim, fast). Swap to <code>bge-base</code> (768-dim) for stronger retrieval if you have the GPU/RAM headroom to spare — requires <code>--recreate</code> on both indices.</td></tr>
+      <tr><td><code>RRF_K</code></td><td><code>config.py</code></td><td>Reciprocal-rank-fusion constant (default 60, the standard value) balancing BM25 vs. kNN contribution.</td></tr>
+    </table>
+    </div>
+
+    <h3>Generative model (GPT decoder)</h3>
+    <p>Presets land in a 1M–50M parameter budget on purpose — small enough to train in minutes to hours on modest hardware, not days.</p>
+    <div class="table-wrap">
+    <table>
+      <tr><th>Tier</th><th>Layers</th><th>Heads</th><th>Embedding dim</th><th>~Params</th><th>Trains for real today?</th></tr>
+      <tr><td>nano</td><td class="tabular-nums">4</td><td class="tabular-nums">4</td><td class="tabular-nums">128</td><td class="tabular-nums">~1.3M</td><td>Yes</td></tr>
+      <tr><td>small</td><td class="tabular-nums">6</td><td class="tabular-nums">8</td><td class="tabular-nums">256</td><td class="tabular-nums">~6.9M</td><td>Yes</td></tr>
+      <tr><td>medium</td><td class="tabular-nums">8</td><td class="tabular-nums">8</td><td class="tabular-nums">384</td><td class="tabular-nums">~17.4M</td><td>Yes</td></tr>
+      <tr><td>large</td><td class="tabular-nums">12</td><td class="tabular-nums">8</td><td class="tabular-nums">512</td><td class="tabular-nums">~42.1M</td><td>Yes</td></tr>
+    </table>
+    </div>
+    <p class="secondary">
+      The frontend's Build Model tab also offers heterogeneous presets (Conv-Attention Hybrid,
+      Attention-Heavy, Deep &amp; Narrow, Shallow &amp; Wide) that mix attention / MLP / 1D-conv /
+      normalization layers per your own design — these are a real, useful way to reason about
+      architecture tradeoffs (local vs. global mixing, depth vs. width), but only the four
+      homogeneous presets above have a matching backend today, so custom/hybrid stacks still
+      train against a simulated loss curve rather than a real PyTorch run.
+    </p>
+    <p class="secondary">
+      Rule of thumb: start at <code>nano</code> on CPU to validate your data/config, then move to
+      <code>small</code>/<code>medium</code> on a GPU with more steps and a larger sample size.
+      Watch train vs. val loss in the Training tab — rising val loss while train loss keeps
+      falling is your overfitting signal, not a fixed step count.
+    </p>
+
+    <h3>Embedding model (contrastive encoder)</h3>
+    <ul>
+      <li>Bigger <code>batch_size</code> directly helps here in a way it doesn't for the generator — every other item in the batch is a free in-batch negative for the contrastive loss.</li>
+      <li><code>--source both</code> gives the broadest semantic coverage (rules <em>and</em> card text); narrow to one source only if you specifically want a rules-only or cards-only embedding space.</li>
+      <li>After a run, check <code>runs/embed-&lt;timestamp&gt;/meta.json</code>'s <code>sanity_top1_acc</code> — the fraction of a small held-out set where the correct name↔body pairing ranked first. Read it as "is this learning something," not as a retrieval-quality benchmark.</li>
+      <li>This encoder does not replace the live retrieval embedding model yet — <code>bge-small</code> stays in the hybrid search path until a self-trained encoder is validated against it on a real eval set (see Roadmap).</li>
+    </ul>
+
+    <h3>Experimentation workflow</h3>
+    <p>
+      A model in the workbench can accumulate several <em>trained versions</em> — same
+      architecture, different epochs/data source/sample size. Train a couple of variants in the
+      Training tab, then open the Compare tab to see one bar per version rather than per model, so
+      a training-strategy change is as visible as an architecture change.
+    </p>
+  </section>
+
+  <section id="roadmap">
+    <div class="eyebrow">Roadmap</div>
+    <h2>Where this goes next</h2>
+    <div class="roadmap-grid">
+      <div class="roadmap-col">
+        <h3><span class="dot" style="background:var(--red)"></span>Near-term</h3>
+        <ul>
+          <li><b>Eval set + recall@k.</b> 100–200 labeled prompts per purpose (a small seed set already ships in the Compare tab) to measure BM25-alone vs. kNN-alone vs. hybrid retrieval quality honestly.</li>
+          <li><b>SFT dataset.</b> Purpose-specific fine-tuning examples for <code>game_state</code>/<code>deck_building</code> don't exist yet — pretraining alone doesn't make the model answer in the right shape.</li>
+          <li><b>Trained router.</b> Replace the heuristic classifier in <code>route.py</code> with a small trained model (or a linear head over embeddings) once the encoder above is further along.</li>
+        </ul>
+      </div>
+      <div class="roadmap-col">
+        <h3><span class="dot" style="background:var(--yellow)"></span>Mid-term</h3>
+        <ul>
+          <li><b>Real training for hybrid architectures.</b> Extend the backend to actually train the Build Model tab's heterogeneous layer stacks, not just the four homogeneous presets.</li>
+          <li><b>Validate the encoder for retrieval.</b> Benchmark it against <code>bge-small</code> on the eval set above before it's ever considered as a live replacement.</li>
+          <li><b>Server-side fusion + reranker.</b> Move RRF to Elasticsearch's own <code>rrf</code> retriever and add a reranking pass (<code>text_similarity_reranker</code> or a local cross-encoder) over the top candidates.</li>
+          <li><b>CUDA profiling pass.</b> The mixed-precision / batching code paths are written and documented for CUDA but have only run on CPU so far — a real GPU run is needed to actually profile where time and memory go.</li>
+        </ul>
+      </div>
+      <div class="roadmap-col">
+        <h3><span class="dot" style="background:var(--aqua)"></span>Longer-term</h3>
+        <ul>
+          <li><b>Benchmark corpus at scale.</b> Grow the Compare tab's ~15–20-per-purpose seed set toward the 500–1000-prompt target.</li>
+          <li><b>Magic Tournament Rules.</b> Index the MTR as a third source for tournament/REL-specific questions.</li>
+          <li><b>Formats beyond Commander.</b> <code>deck.py</code>'s format rules already support more than Commander — extending training/eval to them is deliberately deferred, not blocked.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    See <code>CLAUDE.md</code> and <code>PLAN.md</code> in this repo for the full engineering detail behind everything above.
+  </footer>
+
+</main>
+
+<script>
+  (function () {
+    var root = document.documentElement;
+    var btn = document.getElementById('themeToggle');
+    var saved = localStorage.getItem('mtg-gpt-docs-theme');
+    if (saved) root.setAttribute('data-theme', saved);
+    btn.addEventListener('click', function () {
+      var current = root.getAttribute('data-theme') ||
+        (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      var next = current === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('mtg-gpt-docs-theme', next);
+    });
+  })();
+</script>
+
+</body>
+</html>

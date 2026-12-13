@@ -32,8 +32,7 @@ from elasticsearch import helpers
 from . import cardnames, registry
 from .config import CARDS_INDEX, RULES_INDEX, RUNS_DIR
 from .es import client
-from .models.gpt import GPT, GPTConfig
-from .models.sizing import PRESETS
+from .models.gpt import GPT, GPTConfig, PreNormResidual
 from .tokenizer import CharTokenizer
 
 # ---------- corpus: pulling raw text out of Elasticsearch ----------
@@ -94,6 +93,8 @@ def build_corpus(source="both", es=None, sample_size=None):
 
 
 def _shared_tokenizer_path():
+    """Where the one tokenizer shared by every run lives - see get_or_build_tokenizer's
+    docstring just below for why it's shared rather than per-run."""
     return RUNS_DIR / "tokenizer.json"
 
 
@@ -119,6 +120,11 @@ def get_or_build_tokenizer(text):
 
 
 def pick_device(preference="auto"):
+    """preference: 'auto' | 'cpu' | 'cuda' (the CLI's --device / the frontend's device choice).
+    'auto' is the common case: use a GPU if this machine actually has one visible to torch,
+    otherwise fall back to CPU - torch.device itself never does this detection for you, which
+    is why every entry point into training resolves a preference string through this function
+    rather than constructing a torch.device directly."""
     if preference == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(preference)
@@ -250,11 +256,87 @@ def evaluate(model, data, cfg, eval_iters=20):
     return losses.mean().item()
 
 
+@torch.no_grad()
+def generate_sample(model, train_data, tokenizer, cfg, prompt_len=20, max_new_tokens=100):
+    """Seeds generation with the first prompt_len tokens of the *training* data (guaranteed to
+    be real, in-vocab characters - an arbitrary literal string risks containing a character the
+    tokenizer never saw) and decodes max_new_tokens of continuation. Same eval()/train() bracket
+    as evaluate() for the same reason: this is meant to show what the model has learned, not its
+    training-time (dropout-affected) behavior - though with this project's default dropout=0.0
+    the two are currently identical either way.
+
+    At a char-level tokenizer, expect this to look like noise for the first several checkpoints
+    and only start resembling real words/structure after enough steps - that's the point of
+    showing it over time rather than just once at the end.
+    """
+    model.eval()
+    seed = train_data[:prompt_len].unsqueeze(0).to(cfg.device)  # (1, prompt_len)
+    with torch.autocast(device_type=cfg.device.type, dtype=cfg.dtype):
+        out = model.generate(seed, max_new_tokens=max_new_tokens, temperature=0.8, top_k=20)
+    model.train()
+    return tokenizer.decode(out[0].tolist())
+
+
+@torch.no_grad()
+def capture_layer_stats(model, val_data, cfg, eval_iters=None):
+    """Mean absolute activation per top-level layer (model.transformer.h), averaged over
+    eval_iters val batches - the same aggregation treatment evaluate() gives val_loss. Hooks are
+    registered right before this call and removed right after (try/finally), rather than left
+    permanently attached behind a boolean flag - that gives zero steady-state hook overhead on
+    the hot per-step training path by construction, since the hook objects simply don't exist
+    outside this function's call, which only ever runs at eval_interval cadence.
+
+    Hooks the *sublayer* inside each PreNormResidual (the wrapped attention/mlp/etc. module
+    itself), not the wrapper - that captures "how much did this layer add," which stays
+    meaningful at any depth, rather than the post-residual stream (which tends to grow roughly
+    monotonically with depth from pure residual accumulation regardless of any one layer's own
+    contribution). A bare StandaloneNorm ("norm" layer kind) has no sublayer to hook, so its own
+    norm module is hooked directly - its output is that layer's entire contribution, there being
+    no residual to subtract out.
+
+    Returned in model.transformer.h's list order, matching the frontend's cfg.layers order
+    position-for-position - the only thing that correlates a frontend diagram node (keyed by a
+    frontend-only id the backend has no concept of) to a backend layer is list position, so this
+    order must never be reshuffled or re-keyed by kind anywhere in the pipeline.
+    """
+    eval_iters = eval_iters or cfg.eval_iters
+    sums = [0.0] * len(model.transformer.h)
+    handles = []
+
+    def make_hook(i):
+        def hook(_module, _input, output):
+            sums[i] += output.detach().abs().mean().item()
+        return hook
+
+    for i, layer in enumerate(model.transformer.h):
+        target = layer.sublayer if isinstance(layer, PreNormResidual) else layer.norm
+        handles.append(target.register_forward_hook(make_hook(i)))
+
+    model.eval()
+    try:
+        for _ in range(eval_iters):
+            x, _y = get_batch(val_data, cfg.block_size, cfg.batch_size, cfg.device)
+            with torch.autocast(device_type=cfg.device.type, dtype=cfg.dtype):
+                model(x)
+    finally:
+        model.train()
+        for handle in handles:
+            handle.remove()
+
+    return [s / eval_iters for s in sums]
+
+
 # ---------- the training loop ----------
 
 
 @dataclass
 class TrainConfig:
+    """Every knob train() below reads, bundled into one object so run_pretrain can build it
+    once and pass it down, and so a run's hyperparameters are a single plain-data object
+    registry.py can serialize as-is into a run's train.json. device/dtype are resolved
+    automatically in __post_init__ when left at their defaults - pick_device/pick_dtype's
+    own docstrings own that resolution logic, not this class."""
+
     batch_size: int = 32
     block_size: int = 256
     max_steps: int = 200
@@ -274,7 +356,7 @@ class TrainConfig:
             self.dtype = pick_dtype(self.device)
 
 
-def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_stop=None):
+def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_stop=None, tokenizer=None):
     """run_id, if given, is a registry.py run id: step/loss metrics get appended to it live via
     registry.append_metric as training progresses (so a UI could tail the run's metrics.jsonl
     mid-training), independent of the final checkpoint save that happens after this returns.
@@ -284,6 +366,9 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
     when training runs on a background thread per request - see train_service.py); returning True
     ends the loop early at a clean step boundary rather than mid-backward-pass. This is cooperative
     cancellation, not a thread kill - the loop has to actually check in for it to take effect.
+
+    tokenizer, if given (and run_id is also given), generates and logs a short text sample at the
+    same eval_interval cadence as the val-loss check below - see generate_sample's docstring.
     """
     model.to(cfg.device)
     opt = configure_optimizer(model, cfg.weight_decay, cfg.lr)
@@ -342,14 +427,20 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
         # (treating the whole model as one long flattened vector of gradients) and, only if that
         # norm exceeds grad_clip, rescales every gradient proportionally so the combined norm
         # becomes exactly grad_clip. A cheap guard against the occasional unlucky batch producing
-        # an outsized gradient that would otherwise take an overly large, destabilizing step.
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+        # an outsized gradient that would otherwise take an overly large, destabilizing step. The
+        # returned value is the *pre-clip* norm - logging it is what lets a chart show clipping
+        # actually kicking in (points where grad_norm > cfg.grad_clip).
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
         scaler.step(opt)  # calls opt.step() unless this round's gradients were inf/nan
         scaler.update()  # adjusts the scale factor up/down for next iteration
 
         if run_id and step % log_every == 0:
             registry.append_metric(
-                run_id, {"step": step, "loss": accum_loss, "lr": lr, "elapsed_s": time.time() - t0}
+                run_id,
+                {
+                    "step": step, "loss": accum_loss, "lr": lr, "elapsed_s": time.time() - t0,
+                    "grad_norm": grad_norm.item(),
+                },
             )
 
         is_last = step == cfg.max_steps - 1
@@ -357,6 +448,12 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
             val_loss = evaluate(model, val_data, cfg, eval_iters=cfg.eval_iters)
             if run_id:
                 registry.append_metric(run_id, {"step": step, "val_loss": val_loss})
+            if run_id and tokenizer is not None:
+                sample = generate_sample(model, train_data, tokenizer, cfg)
+                registry.append_metric(run_id, {"step": step, "sample": sample})
+            if run_id:
+                layer_stats = capture_layer_stats(model, val_data, cfg)
+                registry.append_metric(run_id, {"step": step, "layer_stats": layer_stats})
 
     return model
 
@@ -365,17 +462,30 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
 
 
 def run_pretrain(
-    tier="nano", source="both", max_steps=200, device="auto", purpose=None,
-    sample_size=None, val_split=0.1, run_id=None, should_stop=None,
+    layers, n_embd, block_size, source="both", max_steps=200, device="auto", purpose=None,
+    sample_size=None, val_split=0.1, run_id=None, should_stop=None, tier=None,
+    lr=None, warmup_steps=None, weight_decay=None, grad_clip=None,
 ):
-    """End to end: pull the corpus from Elasticsearch, tokenize it, build a model at the given
-    sizing.py preset, train it, and save a run to the registry. Returns the run_id.
+    """End to end: pull the corpus from Elasticsearch, tokenize it, build a model from the given
+    architecture, train it, and save a run to the registry. Returns the run_id.
+
+    layers/n_embd/block_size are the full architecture payload - a plain list[dict] of layer
+    specs plus the two global shape fields (see models/gpt.py's GPTConfig docstring for the
+    per-kind spec shape). This takes the exact same shape whether it came from one of
+    models/sizing.py's PRESETS (expanded by the caller - see cli.py's cmd_train) or a fully
+    custom stack built in the frontend's Build Model tab: there is no separate "preset" code
+    path, every architecture trains through this one. `tier` is purely a display label written
+    into meta.json when the caller happens to know one (e.g. "nano") - never a structural lookup.
 
     run_id can be supplied by the caller (train_service.py does this) so a status endpoint can
     find the run's directory - with its "running" meta.json and growing metrics.jsonl - before
     this function ever returns; otherwise one is minted here and the run is only visible once
     finished. The initial registry.save_run below happens before the (potentially slow) corpus
     pull and training loop specifically so that early visibility holds true.
+
+    lr/warmup_steps/weight_decay/grad_clip: optional overrides for TrainConfig's own defaults
+    (3e-4, 20, 0.1, 1.0) - None (the default here) means "use whatever TrainConfig already
+    defaults to," not "pass None through to TrainConfig" (which would be a dataclass type error).
     """
     run_id = run_id or registry.new_run_id("gen-pretrain")
     meta = {
@@ -397,13 +507,19 @@ def run_pretrain(
         split = int((1 - val_split) * len(ids))
         train_ids, val_ids = ids[:split], ids[split:]
 
-        arch_kwargs = dict(PRESETS[tier])
-        arch_kwargs["vocab_size"] = tokenizer.vocab_size  # the real corpus vocab, not the preset's placeholder
-        gcfg = GPTConfig(**arch_kwargs)
+        # The real corpus vocab, not a preset placeholder - GPTConfig.layers/n_embd/block_size
+        # are exactly what the caller passed in, untouched.
+        gcfg = GPTConfig(vocab_size=tokenizer.vocab_size, block_size=block_size, layers=layers, n_embd=n_embd)
         model = GPT(gcfg)
 
-        cfg = TrainConfig(block_size=gcfg.block_size, max_steps=max_steps, device=pick_device(device))
-        train(model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop)
+        overrides = {
+            "lr": lr, "warmup_steps": warmup_steps, "weight_decay": weight_decay, "grad_clip": grad_clip,
+        }
+        cfg = TrainConfig(
+            block_size=gcfg.block_size, max_steps=max_steps, device=pick_device(device),
+            **{k: v for k, v in overrides.items() if v is not None},
+        )
+        train(model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop, tokenizer=tokenizer)
         final_status = "stopped" if (should_stop and should_stop()) else "completed"
 
         # torch.save pickles the model's state_dict (an OrderedDict of {parameter_name: tensor}) -
@@ -418,7 +534,11 @@ def run_pretrain(
                 run_id,
                 meta={**meta, "status": final_status, "device": str(cfg.device)},
                 arch=vars(gcfg),
-                train={"max_steps": max_steps, "lr": cfg.lr, "batch_size": cfg.batch_size, "val_split": val_split},
+                train={
+                    "max_steps": max_steps, "lr": cfg.lr, "batch_size": cfg.batch_size, "val_split": val_split,
+                    "warmup_steps": cfg.warmup_steps, "weight_decay": cfg.weight_decay, "grad_clip": cfg.grad_clip,
+                    "grad_accum_steps": cfg.grad_accum_steps,
+                },
                 tokenizer_ref={"path": str(_shared_tokenizer_path()), "vocab_size": tokenizer.vocab_size},
                 checkpoint_path=tmp_path,
             )

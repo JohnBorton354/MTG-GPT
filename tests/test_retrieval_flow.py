@@ -17,6 +17,9 @@ CARDS = {
     "narset": {"name": "Narset, Enlightened Master", "front_name": "Narset, Enlightened Master",
                "short_name": "Narset", "mana_cost": "{4}{U}{U}", "type_line": "Legendary Creature — Human Wizard",
                "oracle_text": "Narset, Enlightened Master deals damage.", "rulings": []},
+    "narset2": {"name": "Narset, Parter of Veils", "front_name": "Narset, Parter of Veils",
+                "short_name": "Narset", "mana_cost": "{1}{U}{U}", "type_line": "Legendary Creature — Human Wizard",
+                "oracle_text": "Each opponent can't draw more than one card each turn.", "rulings": []},
 }
 CARD = CARDS["qb"]  # kept for backward compat with the existing context-building test
 
@@ -38,10 +41,8 @@ class FakeES:
         if index == retrieve.CARDS_INDEX:
             if query and "term" in query:
                 field, value = next(iter(query["term"].items()))
-                for cid, c in CARDS.items():
-                    if _field_value(c, field).lower() == value:
-                        return {"hits": {"hits": [{"_id": cid, "_source": c}]}}
-                return {"hits": {"hits": []}}
+                matches = [(cid, c) for cid, c in CARDS.items() if _field_value(c, field).lower() == value]
+                return {"hits": {"hits": [{"_id": cid, "_source": c} for cid, c in matches[:size]]}}
             if query and "match" in query:
                 found = _fuzzy_match(query["match"]["name"]["query"])
                 if found:
@@ -60,6 +61,9 @@ def test_lookup_card_short_name_and_fuzzy():
     r = Retriever.__new__(Retriever)  # skip __init__'s glossary vocab scan
     r.es = FakeES()
 
+    # "Narset" is ambiguous (two cards share that short_name) - lookup_card still has to
+    # return its one best guess rather than raise or return None, for every caller that
+    # can't act on ambiguity itself (deck checks, the API, data-view).
     short = r.lookup_card("Narset")
     assert short["name"] == "Narset, Enlightened Master" and short["_exact"]
 
@@ -67,6 +71,57 @@ def test_lookup_card_short_name_and_fuzzy():
     assert fuzzy["name"] == "Questing Beast" and not fuzzy["_exact"]
 
     assert r.lookup_card("Zzyzx") is None
+
+
+def test_lookup_card_candidates_surfaces_ambiguity():
+    r = Retriever.__new__(Retriever)
+    r.es = FakeES()
+
+    candidates = r.lookup_card_candidates("Narset")
+    names = {c["name"] for c in candidates}
+    assert names == {"Narset, Enlightened Master", "Narset, Parter of Veils"}
+
+    # An unambiguous name still comes back as a single-item list, not a bare dict.
+    assert [c["name"] for c in r.lookup_card_candidates("Questing Beast")] == ["Questing Beast"]
+    assert r.lookup_card_candidates("Zzyzx") == []
+
+
+def test_resolve_card_mentions_unambiguous_name_never_prompts():
+    r = Retriever.__new__(Retriever)
+    r.es = FakeES()
+    prompts = []
+
+    out = ask.resolve_card_mentions(r, "what does [[Questing Beast]] do", ask_fn=lambda msg: prompts.append(msg) or "1")
+    assert prompts == []
+    assert out == "what does [[Questing Beast]] do"
+
+
+def test_resolve_card_mentions_prompts_and_rewrites_on_ambiguous_name():
+    r = Retriever.__new__(Retriever)
+    r.es = FakeES()
+    prompts = []
+
+    out = ask.resolve_card_mentions(r, "what does [[Narset]] do", ask_fn=lambda msg: prompts.append(msg) or "2")
+    assert len(prompts) == 1  # prompted exactly once
+    assert out == "what does [[Narset, Parter of Veils]] do"  # choice "2" -> second candidate
+    assert "[[Narset]]" not in out
+
+
+def test_resolve_card_mentions_falls_back_to_first_candidate_on_bad_input():
+    r = Retriever.__new__(Retriever)
+    r.es = FakeES()
+
+    out = ask.resolve_card_mentions(r, "[[Narset]]?", ask_fn=lambda msg: "not-a-number")
+    assert out == "[[Narset, Enlightened Master]]?"
+
+
+def test_resolve_card_mentions_dedupes_repeated_mentions():
+    r = Retriever.__new__(Retriever)
+    r.es = FakeES()
+    prompts = []
+
+    ask.resolve_card_mentions(r, "[[Narset]] versus [[Narset]]", ask_fn=lambda msg: prompts.append(msg) or "1")
+    assert len(prompts) == 1  # the same ambiguous name is only ever asked about once
 
 
 def test_rrf_rewards_agreement():

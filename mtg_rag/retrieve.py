@@ -75,8 +75,12 @@ class Retriever:
         return [{**d["_source"], "_id": d["_id"], "_score": None} for d in res["docs"] if d.get("found")]
 
     # ---------- cards ----------
-    def lookup_card(self, name):
-        """Exact name -> front face of a DFC/split card -> short/'called' name -> fuzzy match."""
+    def lookup_card_candidates(self, name, limit=10):
+        """Exact name -> front face of a DFC/split card -> short/'called' name -> fuzzy match.
+        Returns every hit at whichever tier first produces any, instead of collapsing to one -
+        so a genuinely ambiguous name (e.g. several different Narset planeswalkers all sharing
+        that short_name) can be surfaced to the caller rather than silently guessing. An empty
+        list means no tier matched anything."""
         n = name.strip().lower()
         for q in (
             {"term": {"name.raw": n}},
@@ -84,10 +88,19 @@ class Retriever:
             {"term": {"short_name": n}},
             {"match": {"name": {"query": name, "fuzziness": "AUTO", "operator": "and"}}},
         ):
-            hits = self.es.search(index=CARDS_INDEX, size=1, query=q, source_excludes=NO_VEC)["hits"]["hits"]
+            hits = self.es.search(index=CARDS_INDEX, size=limit, query=q, source_excludes=NO_VEC)["hits"]["hits"]
             if hits:
-                return {**hits[0]["_source"], "_id": hits[0]["_id"], "_exact": "match" not in q}
-        return None
+                exact = "match" not in q
+                return [{**h["_source"], "_id": h["_id"], "_exact": exact} for h in hits]
+        return []
+
+    def lookup_card(self, name):
+        """The single best-guess match (first candidate from lookup_card_candidates) - what
+        every non-interactive caller (deck legality checks, the API, data-view) wants. Callers
+        that can act on ambiguity themselves (e.g. the interactive chat flow in ask.py) should
+        call lookup_card_candidates directly instead of guessing which one the user meant."""
+        candidates = self.lookup_card_candidates(name, limit=1)
+        return candidates[0] if candidates else None
 
     def search_cards(self, query, hints, k=8, pool=50):
         named = [c for c in (self.lookup_card(n) for n in hints.card_names) if c]

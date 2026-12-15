@@ -19,5 +19,14 @@ services:
     depends_on: [elasticsearch]
     profiles: [kibana]
 
+  falkordb:   # Cypher-compatible graph DB for the Graph tab - see mtg_rag/export_graph.py
+    image: falkordb/falkordb:latest
+    ports:
+      - "6379:6379"   # Redis/Cypher protocol - what mtg_rag/graph.py's client connects to
+      - "3000:3000"   # FalkorDB's own bundled browser UI ("FalkorDB Lite"), usable directly
+    volumes:
+      - falkordata:/data
+
 volumes:
   esdata:
+  falkordata:

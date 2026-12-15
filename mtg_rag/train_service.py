@@ -17,6 +17,7 @@ from .models.gpt import GPTConfig
 
 _lock = threading.Lock()
 _stop_events: dict[str, threading.Event] = {}
+_pause_events: dict[str, threading.Event] = {}
 
 
 def start_run(
@@ -50,9 +51,10 @@ def start_run(
     max_steps = max(10, min(2000, steps_per_epoch * epochs))
 
     run_id = registry.new_run_id("gen-pretrain")
-    stop_event = threading.Event()
+    stop_event, pause_event = threading.Event(), threading.Event()
     with _lock:
         _stop_events[run_id] = stop_event
+        _pause_events[run_id] = pause_event
 
     def _run():
         try:
@@ -60,7 +62,7 @@ def start_run(
                 layers=layers, n_embd=n_embd, block_size=block_size,
                 source=source, max_steps=max_steps, device=device, purpose=purpose,
                 sample_size=sample_size, val_split=val_split, run_id=run_id,
-                should_stop=stop_event.is_set, tier=tier,
+                should_stop=stop_event.is_set, should_pause=pause_event.is_set, tier=tier,
                 lr=lr, warmup_steps=warmup_steps, weight_decay=weight_decay, grad_clip=grad_clip,
             )
         except Exception:
@@ -68,6 +70,7 @@ def start_run(
         finally:
             with _lock:
                 _stop_events.pop(run_id, None)
+                _pause_events.pop(run_id, None)
 
     threading.Thread(target=_run, daemon=True, name=f"train-{run_id}").start()
     return run_id
@@ -82,6 +85,44 @@ def stop_run(run_id):
         return False
     ev.set()
     return True
+
+
+def pause_run(run_id):
+    """Signals the run's pause event; returns False if the run isn't currently tracked."""
+    with _lock:
+        ev = _pause_events.get(run_id)
+    if ev is None:
+        return False
+    ev.set()
+    return True
+
+
+def resume_run(run_id):
+    """Re-validates "paused" status here (train.resume_pretrain also does, but checking before
+    launching the thread lets a bad resume request 400 immediately)."""
+    run = registry.load_run(run_id)
+    if run is None:
+        raise ValueError(f"no run found: {run_id!r}")
+    if run["meta"].get("status") != "paused":
+        raise ValueError(f"run {run_id!r} has status {run['meta'].get('status')!r}, not 'paused'")
+
+    stop_event, pause_event = threading.Event(), threading.Event()
+    with _lock:
+        _stop_events[run_id] = stop_event
+        _pause_events[run_id] = pause_event
+
+    def _run():
+        try:
+            train.resume_pretrain(run_id, should_stop=stop_event.is_set, should_pause=pause_event.is_set)
+        except Exception:
+            pass  # already recorded as meta.status == "error" by resume_pretrain itself
+        finally:
+            with _lock:
+                _stop_events.pop(run_id, None)
+                _pause_events.pop(run_id, None)
+
+    threading.Thread(target=_run, daemon=True, name=f"train-resume-{run_id}").start()
+    return run_id
 
 
 def get_status(run_id):

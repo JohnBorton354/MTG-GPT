@@ -7,6 +7,8 @@
     python -m mtg_rag train --tier nano --steps 200 --source both   # pretrain a GPT (SFT not built yet)
     python -m mtg_rag train --tier nano --dry-run                   # param-count preview, no training
     python -m mtg_rag train-embed --tier nano --steps 200 --source both  # contrastive encoder (Phase 5)
+    python -m mtg_rag align --parent-run gen-pretrain-... --steps 200    # DPO alignment, see train_dpo.py
+    python -m mtg_rag export-graph --recreate               # rebuild the FalkorDB graphs (Graph tabs)
     python -m mtg_rag use "what does trample do"            # retrieval, + a trained model once one exists
     python -m mtg_rag                                       # interactive numbered menu
 
@@ -17,7 +19,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import ask, ingest_cards, ingest_rules, registry, train, train_embed
+from . import ask, export_graph, ingest_cards, ingest_rules, ingest_symbology, registry, train, train_dpo, train_embed
+from .config import GRAPH_NAMES
 from .dataview import show_lookup, show_masking
 from .models.encoder import ENCODER_PRESETS
 from .models.sizing import PRESETS, describe
@@ -70,6 +73,30 @@ def cmd_train_embed(args):
     )
     run = registry.load_run(run_id)
     print(f"{run_id}: {run['meta']['status']} -> {registry.run_dir(run_id)}")
+
+
+def cmd_align(args):
+    """DPO post-training alignment on top of a completed gen-pretrain run - see train_dpo.py's
+    module docstring for the preference-pair construction and the loss itself."""
+    print(f"DPO-aligning parent={args.parent_run} source={args.source} steps={args.steps} "
+          f"beta={args.beta} device={args.device} ...")
+    run_id = train_dpo.run_dpo(
+        args.parent_run, source=args.source, max_steps=args.steps, device=args.device, beta=args.beta,
+    )
+    run = registry.load_run(run_id)
+    print(f"{run_id}: {run['meta']['status']} -> {registry.run_dir(run_id)}")
+
+
+def cmd_symbology(args):
+    """Caches Scryfall's mana/tap/loyalty symbol list to data/symbology.json - see
+    ingest_symbology.py's module docstring for what this feeds (lora_base.py's custom tokens)."""
+    ingest_symbology.run(args)
+
+
+def cmd_export_graph(args):
+    """Rebuilds one or all three FalkorDB graphs (rules/cards/combined) from the current
+    Elasticsearch corpus - see export_graph.py's module docstring for each graph's shape."""
+    export_graph.run(args)
 
 
 def cmd_use(args):
@@ -130,6 +157,19 @@ def build_parser():
     train_embed_p.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
     train_embed_p.add_argument("--dry-run", action="store_true", help="print the param-count estimate, don't train")
 
+    align_p = sub.add_parser("align", help="DPO post-training alignment on top of a completed pretrain run")
+    align_p.add_argument("--parent-run", required=True, help="a completed gen-pretrain run id")
+    align_p.add_argument("--steps", type=int, default=200, help="max training steps")
+    align_p.add_argument("--source", default="both", choices=["mtg-rules", "mtg-cards", "both"])
+    align_p.add_argument("--device", default="auto", help="'auto', 'cpu', or 'cuda'")
+    align_p.add_argument("--beta", type=float, default=0.1, help="reference-deviation strength")
+
+    ingest_symbology.build_parser_args(sub)
+
+    export_graph_p = sub.add_parser("export-graph", help="export cards+rules into FalkorDB as three graphs")
+    export_graph_p.add_argument("--recreate", action="store_true", help="wipe the graph(s) being rebuilt first for a clean rebuild")
+    export_graph_p.add_argument("--graph", choices=[*GRAPH_NAMES, "all"], default="all", help="which graph(s) to (re)build")
+
     use = sub.add_parser("use", help="answer a question via retrieval + (once trained) a local model")
     use.add_argument("question", nargs="*")
     use.add_argument("--deck", help="path to a decklist .txt")
@@ -150,6 +190,12 @@ def run(args):
         cmd_train(args)
     elif args.command == "train-embed":
         cmd_train_embed(args)
+    elif args.command == "align":
+        cmd_align(args)
+    elif args.command == "symbology":
+        cmd_symbology(args)
+    elif args.command == "export-graph":
+        cmd_export_graph(args)
     elif args.command == "use":
         cmd_use(args)
     else:
@@ -211,6 +257,28 @@ def menu_train_embed():
     cmd_train_embed(argparse.Namespace(tier=tier, steps=steps, source=source, device="auto", dry_run=False))
 
 
+def menu_align():
+    parent_run = _ask("Parent gen-pretrain run id (required)")
+    if not parent_run:
+        print("A parent run id is required.")
+        return
+    steps = int(_ask("Max steps", "200"))
+    source = _ask("Source (mtg-rules/mtg-cards/both)", "both")
+    beta = float(_ask("Beta", "0.1"))
+    cmd_align(argparse.Namespace(parent_run=parent_run, steps=steps, source=source, device="auto", beta=beta))
+
+
+def menu_symbology():
+    refresh = _yes("Re-download even if already cached? (y/N)")
+    cmd_symbology(argparse.Namespace(refresh=refresh))
+
+
+def menu_export_graph():
+    recreate = _yes("Wipe the graph(s) first for a clean rebuild? (y/N)")
+    graph = _ask("Which graph? (rules/cards/combined/all)", "all")
+    cmd_export_graph(argparse.Namespace(recreate=recreate, graph=graph))
+
+
 def menu_use():
     q = _ask("Question (blank for interactive loop)")
     fmt = _ask(f"Format (blank for default: {ask.DEFAULT_FORMAT})")
@@ -223,6 +291,9 @@ MENU = [
     ("data view (lookup / self-reference masking)", menu_data_view),
     ("train (pretrain a GPT)", menu_train),
     ("train-embed (contrastive encoder, Phase 5)", menu_train_embed),
+    ("align (DPO post-training)", menu_align),
+    ("symbology (cache Scryfall's mana/tap/loyalty symbols)", menu_symbology),
+    ("export-graph (rebuild the FalkorDB graphs)", menu_export_graph),
     ("use (ask a question)", menu_use),
 ]
 

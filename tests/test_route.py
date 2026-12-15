@@ -33,6 +33,12 @@ def test_deck_building_language_routes_to_deck_building():
     assert purpose == "deck_building"
 
 
+def test_generation_language_routes_to_card_generation():
+    h = Hints(wants_cards=True)
+    purpose, _ = classify("generate a custom card for me", h)
+    assert purpose == "card_generation"
+
+
 def test_no_hints_defaults_to_small_uniform_scores():
     h = Hints()
     purpose, scores = classify("hello", h)

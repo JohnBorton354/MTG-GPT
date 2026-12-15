@@ -4,6 +4,7 @@ import { purposeInfo } from "../types";
 const STATUS_COLOR: Record<ModelDef["status"], string> = {
   untrained: "var(--text-muted)",
   training: "var(--status-warning)",
+  paused: "var(--status-warning)",
   trained: "var(--status-good)",
 };
 

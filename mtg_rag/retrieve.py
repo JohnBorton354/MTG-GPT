@@ -68,6 +68,45 @@ class Retriever:
         expanded = self._get_rules(refs[:4])
         return _dedupe(pinned + fused + expanded)
 
+    def explain_rules(self, query, hints, k=10, pool=30):
+        """Like search_rules, but returns the BM25-only and kNN-only hit lists too (normally
+        computed and immediately discarded) alongside the RRF-fused result, each with real ES
+        scores - for the Data tab's Query inspector, which exists to let you SEE whether the
+        embedding model's kNN pass is actually surfacing the right rule, not just trust it.
+        Deliberately skips search_rules's pinning/glossary-expansion/dedup steps - this is about
+        showing raw retrieval mechanics, not assembling a final answer."""
+        should = [{"multi_match": {"query": query, "fields": ["title^3", "text", "examples^0.5", "section"]}}]
+        for rid in hints.rule_ids:
+            should += [
+                {"term": {"rule_id": {"value": rid, "boost": 20}}},
+                {"term": {"parent_id": {"value": rid, "boost": 8}}},
+            ]
+        for sec in hints.sections:
+            should.append({"term": {"section_id": {"value": sec, "boost": 3}}})
+        for t in hints.terms:
+            should += [
+                {"term": {"title.raw": {"value": t, "boost": 6}}},
+                {"match_phrase": {"text": {"query": t, "boost": 2}}},
+            ]
+        bm25 = self.es.search(
+            index=RULES_INDEX, size=pool, source_excludes=NO_VEC,
+            query={"bool": {"should": should, "minimum_should_match": 1}},
+        )["hits"]["hits"]
+        knn = self.es.search(
+            index=RULES_INDEX, size=pool, source_excludes=NO_VEC,
+            knn={"field": "vector", "query_vector": embed_query(query), "k": pool, "num_candidates": 4 * pool},
+        )["hits"]["hits"]
+        fused = rrf(bm25, knn)[:k]
+
+        def pick(src):
+            return {k2: src.get(k2) for k2 in ("rule_id", "title", "text", "kind")}
+
+        return {
+            "bm25": [{"id": h["_id"], "score": h["_score"], **pick(h["_source"])} for h in bm25[:k]],
+            "knn": [{"id": h["_id"], "score": h["_score"], **pick(h["_source"])} for h in knn[:k]],
+            "fused": [{"id": d["_id"], "score": d["_score"], **pick(d)} for d in fused],
+        }
+
     def _get_rules(self, rule_ids):
         if not rule_ids:
             return []
@@ -118,6 +157,32 @@ class Retriever:
             knn_spec["filter"] = flt
         knn = self.es.search(index=CARDS_INDEX, size=pool, source_excludes=NO_VEC, knn=knn_spec)["hits"]["hits"]
         return _dedupe(named + rrf(bm25, knn))[: max(k, len(named))]
+
+    def explain_cards(self, query, hints, k=10, pool=30):
+        """Cards counterpart to explain_rules - see that method's docstring. Skips search_cards's
+        exact-name-lookup short-circuit entirely (that path never touches BM25/kNN at all), since
+        the point here is specifically the hybrid-search mechanics, not exact lookup."""
+        flt = [{"term": {"legal_formats": hints.format}}] if hints.format else []
+        should = [{"multi_match": {"query": query, "fields": ["name^2", "type_line", "oracle_text", "rulings^0.3"]}}]
+        should += [{"term": {"keywords": t}} for t in hints.terms]
+        bm25 = self.es.search(
+            index=CARDS_INDEX, size=pool, source_excludes=NO_VEC,
+            query={"bool": {"should": should, "filter": flt, "minimum_should_match": 1}},
+        )["hits"]["hits"]
+        knn_spec = {"field": "vector", "query_vector": embed_query(query), "k": pool, "num_candidates": 4 * pool}
+        if flt:
+            knn_spec["filter"] = flt
+        knn = self.es.search(index=CARDS_INDEX, size=pool, source_excludes=NO_VEC, knn=knn_spec)["hits"]["hits"]
+        fused = rrf(bm25, knn)[:k]
+
+        def pick(src):
+            return {k2: src.get(k2) for k2 in ("name", "type_line", "mana_cost", "oracle_text")}
+
+        return {
+            "bm25": [{"id": h["_id"], "score": h["_score"], **pick(h["_source"])} for h in bm25[:k]],
+            "knn": [{"id": h["_id"], "score": h["_score"], **pick(h["_source"])} for h in knn[:k]],
+            "fused": [{"id": d["_id"], "score": d["_score"], **pick(d)} for d in fused],
+        }
 
     # ---------- both ----------
     def retrieve(self, query, k_rules=8, k_cards=6):

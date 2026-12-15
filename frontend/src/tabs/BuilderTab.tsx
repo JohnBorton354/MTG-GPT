@@ -2,14 +2,18 @@ import { useMemo, useState } from "react";
 import { ReactFlow, Background, Controls } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import BlockNode from "../builder/BlockNode";
+import HeadNode from "../builder/HeadNode";
 import { archDiagram } from "../builder/archDiagram";
 import {
   ARCH_PRESETS,
+  BASE_MODELS,
   LAYER_KINDS,
+  LORA_PURPOSES,
   MODEL_PURPOSES,
   archValidationError,
   defaultArchConfig,
   defaultLayer,
+  defaultLoraHyperparams,
   estimateParamCount,
   formatParamCount,
   layerKindInfo,
@@ -18,12 +22,13 @@ import {
   type ArchConfig,
   type LayerBlock,
   type LayerKind,
+  type LoraMode,
   type PresetId,
   type Purpose,
 } from "../types";
 import { useAppStore } from "../store";
 
-const nodeTypes = { block: BlockNode };
+const nodeTypes = { block: BlockNode, headUnit: HeadNode };
 const PRESET_IDS = Object.keys(ARCH_PRESETS) as PresetId[];
 const GLOBAL_FIELDS = [
   ["nEmbd", "Embedding dim (n_embd)"],
@@ -141,6 +146,23 @@ function LayerSizeInput({ layer, nEmbd, onChange }: { layer: LayerBlock; nEmbd: 
 }
 
 export default function BuilderTab() {
+  const [modelKind, setModelKind] = useState<"scratch" | "lora_adapter">("scratch");
+  return (
+    <div>
+      <div style={{ display: "flex", gap: "0.4rem", marginBottom: "0.75rem" }}>
+        <button className={modelKind === "scratch" ? "primary" : "secondary"} onClick={() => setModelKind("scratch")}>
+          Custom
+        </button>
+        <button className={modelKind === "lora_adapter" ? "primary" : "secondary"} onClick={() => setModelKind("lora_adapter")}>
+          LoRA
+        </button>
+      </div>
+      {modelKind === "scratch" ? <ScratchBuilder /> : <LoraBuilder />}
+    </div>
+  );
+}
+
+function ScratchBuilder() {
   const [cfg, setCfg] = useState<ArchConfig>(defaultArchConfig("nano"));
   const [addKind, setAddKind] = useState<LayerKind>("attention");
   const [name, setName] = useState("");
@@ -323,7 +345,7 @@ export default function BuilderTab() {
           {cfg.layers.length === 0 ? (
             <p className="muted" style={{ fontSize: "0.82rem" }}>No layers yet — add one above.</p>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem", maxHeight: "11rem", overflow: "auto" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem", maxHeight: "18rem", overflow: "auto" }}>
               {cfg.layers.map((layer, i) => {
                 const info = layerKindInfo(layer.kind);
                 return (
@@ -336,7 +358,7 @@ export default function BuilderTab() {
                       borderLeft: `4px solid ${info.color}`,
                       background: "var(--surface-2)",
                       borderRadius: "4px",
-                      padding: "0.3rem 0.5rem",
+                      padding: "0.65rem 0.5rem",
                       fontSize: "0.82rem",
                     }}
                   >
@@ -362,7 +384,7 @@ export default function BuilderTab() {
           )}
         </div>
 
-        <div style={{ flex: 1, border: "1px solid var(--border)", borderRadius: "8px", background: "var(--surface-1)" }}>
+        <div style={{ height: "360px", flexShrink: 0, border: "1px solid var(--border)", borderRadius: "8px", background: "var(--surface-1)" }}>
           <ReactFlow
             key={`${cfg.tier}-${cfg.layers.length}`}
             nodes={nodes}
@@ -376,6 +398,176 @@ export default function BuilderTab() {
             <Background />
             <Controls showInteractive={false} />
           </ReactFlow>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LoraBuilder() {
+  const [baseModelId, setBaseModelId] = useState(BASE_MODELS[0].id);
+  const [purpose, setPurpose] = useState<Purpose>(LORA_PURPOSES[0]);
+  const [mode, setMode] = useState<LoraMode>("pretrain");
+  const [loraConfig, setLoraConfig] = useState(defaultLoraHyperparams());
+  const [name, setName] = useState("");
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const addModel = useAppStore((s) => s.addModel);
+
+  const base = BASE_MODELS.find((b) => b.id === baseModelId) ?? BASE_MODELS[0];
+  const canSave = name.trim().length > 0;
+
+  const saveModel = () => {
+    if (!canSave) return;
+    addModel({
+      kind: "lora_adapter",
+      id: crypto.randomUUID(),
+      name: name.trim(),
+      purpose,
+      status: "untrained",
+      createdAt: Date.now(),
+      baseModelId,
+      loraConfig,
+      mode,
+    });
+    setSavedMsg(`Saved "${name.trim()}" to Models (untrained LoRA adapter on ${base.label}).`);
+    setName("");
+  };
+
+  return (
+    <div style={{ display: "flex", gap: "1rem" }}>
+      <div style={{ width: "22rem", flexShrink: 0 }}>
+        <p className="panel-title">LoRA adapter</p>
+        <p className="muted" style={{ fontSize: "0.78rem", marginTop: "-0.4rem" }}>
+          Freeze a public pretrained base model's weights and train only a small adapter plus
+          new MTG-symbol embedding rows on top of it - for game_state/deck_building, which need
+          real language reasoning a from-scratch model this size can't deliver.
+        </p>
+
+        <p className="secondary-text" style={{ fontSize: "0.8rem", fontWeight: 600, marginTop: "0.75rem", marginBottom: "0.3rem" }}>
+          Base model
+        </p>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+          {BASE_MODELS.map((b) => (
+            <label
+              key={b.id}
+              className="card"
+              style={{
+                display: "flex", flexDirection: "column", gap: "0.1rem", cursor: "pointer",
+                padding: "0.5rem 0.7rem", border: b.id === baseModelId ? "1px solid var(--series-blue)" : undefined,
+              }}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+                <input type="radio" name="baseModel" checked={b.id === baseModelId} onChange={() => setBaseModelId(b.id)} />
+                <strong style={{ fontSize: "0.84rem" }}>{b.label}</strong>
+              </span>
+              <span className="muted" style={{ fontSize: "0.72rem", marginLeft: "1.3rem" }}>
+                {b.approxParams} params · ~{b.approxVramGb}GB VRAM · {b.license}
+              </span>
+            </label>
+          ))}
+        </div>
+
+        <p className="secondary-text" style={{ fontSize: "0.8rem", fontWeight: 600, marginTop: "0.9rem", marginBottom: "0.3rem" }}>
+          Purpose
+        </p>
+        <select value={purpose} onChange={(e) => setPurpose(e.target.value as Purpose)} style={{ width: "100%" }}>
+          {LORA_PURPOSES.map((p) => (
+            <option key={p} value={p}>
+              {purposeInfo(p).label}
+            </option>
+          ))}
+        </select>
+
+        <p className="secondary-text" style={{ fontSize: "0.8rem", fontWeight: 600, marginTop: "0.9rem", marginBottom: "0.3rem" }}>
+          Training objective
+        </p>
+        <select value={mode} onChange={(e) => setMode(e.target.value as LoraMode)} style={{ width: "100%" }}>
+          <option value="pretrain">Domain-adaptive pretraining (available now)</option>
+          <option value="sft">Instruction-tuned SFT (needs a datagen/*.py dataset)</option>
+        </select>
+        <p className="muted" style={{ fontSize: "0.72rem", marginTop: "0.3rem" }}>
+          {mode === "pretrain"
+            ? "Next-token prediction over this project's own rules+card corpus, retokenized through the base model's tokenizer - adapts it to this vocabulary with zero new data collection."
+            : "(prompt, completion) pairs with the loss masked to the completion only - needs a labeled dataset a datagen/*.py script produces; point the Training tab at its JSONL path once one exists."}
+        </p>
+      </div>
+
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+        <div className="card" style={{ display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap" }}>
+          <input
+            type="text"
+            placeholder="Adapter name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            style={{ flex: "1 1 10rem" }}
+          />
+          <button className="primary" disabled={!canSave} onClick={saveModel}>
+            Save as untrained LoRA adapter
+          </button>
+          {savedMsg && <span className="secondary-text" style={{ fontSize: "0.82rem" }}>{savedMsg}</span>}
+        </div>
+
+        <div className="card">
+          <p className="panel-title" style={{ marginBottom: "0.5rem" }}>
+            LoRA layer design
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "0.75rem" }}>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Rank (r)
+              <input
+                type="number"
+                min={1}
+                value={loraConfig.r}
+                onChange={(e) => setLoraConfig({ ...loraConfig, r: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Alpha
+              <input
+                type="number"
+                min={1}
+                value={loraConfig.alpha}
+                onChange={(e) => setLoraConfig({ ...loraConfig, alpha: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+            <label className="secondary-text" style={{ fontSize: "0.8rem" }}>
+              Dropout
+              <input
+                type="number"
+                min={0}
+                max={0.9}
+                step={0.01}
+                value={loraConfig.dropout}
+                onChange={(e) => setLoraConfig({ ...loraConfig, dropout: Number(e.target.value) })}
+                style={{ display: "block", width: "100%", marginTop: "0.25rem" }}
+              />
+            </label>
+          </div>
+          <p className="muted" style={{ fontSize: "0.76rem", marginTop: "0.6rem", marginBottom: 0 }}>
+            <strong>Rank</strong> sets each adapted projection's bottleneck width - higher rank
+            means more adapter parameters and more capacity to change the base's behavior, at
+            more memory/compute cost. <strong>Alpha</strong> scales the adapter's contribution
+            relative to the frozen base (effective scale is alpha/r); a common default keeps
+            alpha at 2x rank, as pre-filled here. <strong>Dropout</strong> regularizes the
+            adapter's own weights during training, same role as dropout anywhere else.
+          </p>
+          <p className="muted" style={{ fontSize: "0.76rem", marginTop: "0.5rem", marginBottom: 0 }}>
+            Applied to every q/k/v/o projection and every MLP projection in the base model - the
+            standard target-module set for this architecture family. The base model's own weights
+            never change; only these adapter matrices and the new MTG-symbol embedding rows train.
+          </p>
+        </div>
+
+        <div className="card">
+          <p className="panel-title" style={{ marginBottom: "0.3rem" }}>
+            {base.label}
+          </p>
+          <p className="muted" style={{ fontSize: "0.78rem", margin: 0 }}>
+            {base.approxParams} parameters · {base.license} · ~{base.approxVramGb}GB VRAM for LoRA
+            fine-tuning in bf16. {base.license !== "Apache-2.0" && "Non-commercial use only per its license - disclosed here, not glossed over."}
+          </p>
         </div>
       </div>
     </div>

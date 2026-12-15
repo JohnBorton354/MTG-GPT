@@ -3,7 +3,8 @@ export type Purpose =
   | "rules_lookup"
   | "card_rulings"
   | "game_state"
-  | "deck_building";
+  | "deck_building"
+  | "card_generation";
 
 export interface PurposeInfo {
   id: Purpose;
@@ -51,6 +52,13 @@ export const PURPOSES: PurposeInfo[] = [
     kind: "self_trained",
     color: "var(--series-violet)",
     description: "Commander-only for now; strategic suggestions from a self-trained local model, scoped by hard legality checks first.",
+  },
+  {
+    id: "card_generation",
+    label: "Card generation",
+    kind: "self_trained",
+    color: "var(--series-red)",
+    description: "Generates a full custom card (name + oracle text, no imagery) from chosen attributes — a self-trained model fine-tuned (SFT) on the existing card corpus, not a retrieval algorithm.",
   },
 ];
 
@@ -397,15 +405,84 @@ export function formatParamCount(n: number): string {
   return String(n);
 }
 
-export interface ModelDef {
+export type ModelStatus = "untrained" | "training" | "paused" | "trained";
+
+// ---------- LoRA: a public pretrained base + a trained adapter, instead of a from-scratch arch ----------
+//
+// game_state/deck_building only (see lora_train.LORA_PURPOSES on the backend) - card_generation
+// and the router stay from-scratch. See PLAN.md Phase 2.5 / CLAUDE.md for why.
+
+export const LORA_PURPOSES: Purpose[] = ["game_state", "deck_building"];
+
+export interface BaseModelInfo {
+  id: string; // matches backend lora_base.BASE_MODEL_IDS key, e.g. "qwen2.5-1.5b-instruct"
+  hfId: string;
+  label: string;
+  approxParams: string;
+  license: string;
+  approxVramGb: number;
+}
+
+// License text surfaced here deliberately, not glossed over - the 3B size is Qwen Research
+// License (non-commercial), not Apache-2.0, even though both are "Qwen2.5-Instruct."
+export const BASE_MODELS: BaseModelInfo[] = [
+  {
+    id: "qwen2.5-1.5b-instruct", hfId: "Qwen/Qwen2.5-1.5B-Instruct", label: "Qwen2.5 1.5B Instruct",
+    approxParams: "1.5B", license: "Apache-2.0", approxVramGb: 6,
+  },
+  {
+    id: "qwen2.5-3b-instruct", hfId: "Qwen/Qwen2.5-3B-Instruct", label: "Qwen2.5 3B Instruct",
+    approxParams: "3B", license: "Qwen Research License (non-commercial)", approxVramGb: 10,
+  },
+];
+
+export function baseModelInfo(id: string): BaseModelInfo | undefined {
+  return BASE_MODELS.find((b) => b.id === id);
+}
+
+export interface LoraHyperparams {
+  r: number;
+  alpha: number;
+  dropout: number;
+}
+
+export function defaultLoraHyperparams(): LoraHyperparams {
+  return { r: 16, alpha: 32, dropout: 0.05 };
+}
+
+export type LoraMode = "pretrain" | "sft";
+
+// ---------- ModelDef: a saved model is either a from-scratch architecture or a LoRA adapter ----------
+//
+// `kind` is optional on ScratchModelDef (not just absent) so every ModelDef object already
+// persisted in a user's localStorage before this union existed - which has no `kind` field at
+// all - still matches the scratch branch via `m.kind !== "lora_adapter"`, not a hard `=== "scratch"`
+// check. No zustand migration needed for that reason.
+
+export interface ScratchModelDef {
+  kind?: "scratch";
   id: string;
   name: string;
   purpose: Purpose; // restricted to MODEL_PURPOSES in the Builder UI
-  status: "untrained" | "training" | "trained";
+  status: ModelStatus;
   createdAt: number;
   arch: ArchConfig;
   paramCount: number; // estimateParamCount(arch), cached at save time
 }
+
+export interface LoraAdapterModelDef {
+  kind: "lora_adapter";
+  id: string;
+  name: string;
+  purpose: Purpose; // restricted to LORA_PURPOSES in the Builder UI
+  status: ModelStatus;
+  createdAt: number;
+  baseModelId: string; // BaseModelInfo.id
+  loraConfig: LoraHyperparams;
+  mode: LoraMode;
+}
+
+export type ModelDef = ScratchModelDef | LoraAdapterModelDef;
 
 // ---------- Training ----------
 
@@ -443,6 +520,40 @@ export interface TrainingPoint {
 export interface TrainingSample {
   step: number;
   text: string; // raw character-level model.generate() output - see train.generate_sample
+}
+
+// ---------- LoRA training runs: one per model, like TrainingVersion but shaped for lora_train.py ----------
+//
+// Kept separate from TrainingVersion rather than folding LoRA runs into that type - a LoRA run
+// has no architecture/param-count/simulated-fallback concept at all (every LoRA run is real,
+// there's no from-scratch model behind it to simulate), and config here is just mode/source,
+// not a full ArchConfig-shaped TrainingConfig.
+
+export interface LoraRunConfig {
+  mode: LoraMode;
+  source: TrainingConfig["sourceIndex"];
+  sampleSize: number | null;
+  valSplit: number;
+  maxSteps: number;
+  r: number;
+  alpha: number;
+  dropout: number;
+  learningRate?: number;
+  warmupSteps?: number;
+  gradClip?: number;
+}
+
+export interface LoraRun {
+  id: string;
+  modelId: string;
+  label: string; // "v1", "v2", ... sequential per model, same convention as TrainingVersion
+  config: LoraRunConfig;
+  status: "running" | "paused" | "done" | "stopped" | "error";
+  points: TrainingPoint[];
+  startedAt: number;
+  finishedAt?: number;
+  runId?: string; // mtg_rag registry run id ("gen-lora-..."), once /api/lora/start returns one
+  error?: string;
 }
 
 /** One trained attempt at a model, under one training config. A model can accumulate many
@@ -513,6 +624,71 @@ export const DATA_SOURCES: DataSourceInfo[] = [
 
 export function dataSourceInfo(id: TrainingConfig["sourceIndex"]): DataSourceInfo {
   return DATA_SOURCES.find((d) => d.id === id) ?? DATA_SOURCES[0];
+}
+
+// ---------- Card generation (SFT fine-tuning on top of a completed pretrain run) ----------
+
+export interface RunSummary {
+  run_id: string;
+  kind: "embed" | "gen-pretrain" | "gen-sft" | "gen-dpo";
+  status: "running" | "completed" | "stopped" | "error";
+  purpose?: string | null;
+  parent_run_id?: string | null;
+  tier?: string | null;
+}
+
+export interface SftStartConfig {
+  parent_run_id: string;
+  sample_size: number;
+  batch_size: number;
+  val_split: number;
+  max_steps: number;
+  device?: string;
+}
+
+export interface SftStatus {
+  status: "running" | "completed" | "stopped" | "error" | string;
+  points: { step: number; loss: number; valLoss: number | null }[];
+  parent_run_id?: string | null;
+  error?: string | null;
+}
+
+export interface CardGenAttrs {
+  mana_cost?: string;
+  type_line?: string;
+  colors?: string[];
+  keywords?: string[];
+}
+
+export interface GeneratedCard {
+  name: string;
+  oracle_text: string;
+}
+
+// ---------- Graph tab (FalkorDB) ----------
+
+export interface GraphNode {
+  id: number;
+  labels: string[];
+  properties: Record<string, unknown>;
+}
+
+export interface GraphEdge {
+  id: number;
+  type: string;
+  source: number;
+  target: number;
+}
+
+export interface GraphSnapshot {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  truncated?: boolean; // /api/graph/neighbors only - true if NEIGHBOR_LIMIT was hit
+}
+
+export interface CypherResult {
+  columns: string[];
+  rows: unknown[][];
 }
 
 // ---------- Chat ----------

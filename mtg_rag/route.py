@@ -19,23 +19,25 @@ import re
 from . import hints as H
 
 ROUTES = (
-    "card_info",      # Algorithm 1: card info & legality
-    "rules_lookup",   # Algorithm 2: official rule lookup
-    "card_rulings",   # Algorithm 3: card rulings lookup
-    "game_state",     # Large model 1: game state / rules-interaction Q&A
-    "deck_building",  # Large model 2: deck-building advice
+    "card_info",        # Algorithm 1: card info & legality
+    "rules_lookup",     # Algorithm 2: official rule lookup
+    "card_rulings",     # Algorithm 3: card rulings lookup
+    "game_state",       # Large model 1: game state / rules-interaction Q&A
+    "deck_building",    # Large model 2: deck-building advice
+    "card_generation",  # Large model 3: generate a custom card from attributes
 )
 
-# The 3 algorithms are deterministic retrieval, never an LLM call; the 2 "large model" routes
-# are reserved for questions that genuinely need reasoning over multiple retrieved facts.
+# The 3 algorithms are deterministic retrieval, never an LLM call; the 3 "large model" routes
+# are reserved for questions that genuinely need generation rather than lookup.
 NO_MODEL_ROUTES = frozenset({"card_info", "rules_lookup", "card_rulings"})
-MODEL_ROUTES = frozenset({"game_state", "deck_building"})
+MODEL_ROUTES = frozenset({"game_state", "deck_building", "card_generation"})
 
 RULINGS_RE = re.compile(r"\bruling", re.I)
 GAME_STATE_RE = re.compile(
     r"\b(if|can i|what happens|stack|trigger|order|combat|block|resolve|interaction)\b", re.I
 )
 DECK_RE = re.compile(r"\b(deck|build|cut|include|swap|synergy|recommend|suggest|upgrade)\b", re.I)
+CARDGEN_RE = re.compile(r"\b(generate|design|homebrew|invent|make up|custom card)\b", re.I)
 
 # Used when a Retriever/vocab isn't available (e.g. Elasticsearch unreachable), so the
 # glossary-term signal in hints.extract doesn't go completely dark.
@@ -64,6 +66,8 @@ def classify_scores(query, hints):
         raw["game_state"] += 2.5
     if hints.card_names and GAME_STATE_RE.search(query):
         raw["game_state"] += 1.0
+    if CARDGEN_RE.search(query):
+        raw["card_generation"] += 3.0
 
     total = sum(raw.values())
     return {k: round(v / total, 4) for k, v in raw.items()}

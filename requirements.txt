@@ -4,3 +4,22 @@ requests>=2.31
 pytest>=8
 fastapi>=0.115
 uvicorn[standard]>=0.32
+falkordb>=1.0
+
+# LoRA-on-public-base (see PLAN.md Phase 2.5 / CLAUDE.md): torch is also pulled in transitively
+# by sentence-transformers above, but is listed explicitly here since this project now cares
+# which build (CPU vs CUDA) is installed - see that section for why. Install a CUDA wheel from
+# https://download.pytorch.org/whl/<tag> explicitly; the plain PyPI index only ever serves CPU
+# wheels on Windows.
+torch>=2.2
+transformers>=4.46
+peft>=0.14
+accelerate>=0.34
+# bitsandbytes is NOT a dependency here - unnecessary at 16GB VRAM for a 1.5B/3B model in bf16,
+# and its Windows wheel support lags Linux. Only add if a future larger base model needs
+# 4/8-bit quantization.
+
+# datagen/deck_synergy.py: scrapes edhrec.com (no official API) for commander/card synergy data.
+# Pinned, not >=, since this wraps an unofficial, unversioned-in-spirit scraper of edhrec.com's
+# HTML - a transparent minor bump could silently change behavior with a site redesign.
+pyedhrec==0.0.2

@@ -1,11 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import { useAppStore } from "../store";
-import { ApiError, searchCards, searchRules } from "../api";
+import { ApiError, generateCard, listRuns, searchCards, searchRules } from "../api";
 import { PURPOSES, purposeInfo, type Purpose } from "../types";
 import { StatusBadge } from "../components/Badges";
 
 async function respond(purpose: Purpose, modelName: string, text: string): Promise<string> {
   try {
+    if (purpose === "card_generation") {
+      // Chat only supports "generate me *a* card" today, not parsing prose into structured
+      // attributes (mana cost / type / colors / keywords) - the Generate tab is where
+      // attribute-targeted requests belong. Finds the latest completed SFT run for this
+      // purpose rather than tracking a run id on the model itself.
+      const { runs } = await listRuns("gen-sft", "card_generation");
+      const completed = runs.filter((r) => r.status === "completed");
+      if (completed.length === 0) {
+        return `[${modelName}] No fine-tuned card-generation run yet — fine-tune one in the Generate tab first.`;
+      }
+      const card = await generateCard(completed[completed.length - 1].run_id, {});
+      return `[[${card.name}]]\n${card.oracle_text}\n\n(generated from blank attributes — see the Generate tab to specify cost/type/colors/keywords: "${text}")`;
+    }
     if (purpose === "rules_lookup") {
       const res = await searchRules(text);
       if (res.results.length === 0) return `[${modelName}] No matching rules found.`;

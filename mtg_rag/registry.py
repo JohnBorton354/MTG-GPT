@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 from .config import RUNS_DIR
 
-KINDS = ("embed", "gen-pretrain", "gen-sft")
+KINDS = ("embed", "gen-pretrain", "gen-sft", "gen-dpo", "gen-lora")
 
 
 def new_run_id(kind):
@@ -43,10 +43,14 @@ def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
-def save_run(run_id, *, meta, arch=None, train=None, tokenizer_ref=None, checkpoint_path=None):
+def save_run(run_id, *, meta, arch=None, train=None, tokenizer_ref=None, checkpoint_path=None, checkpoint_dir=None):
     """meta/arch/train/tokenizer_ref: plain dicts, written as-is when given.
     checkpoint_path: an existing file training code already wrote (e.g. via torch.save);
-    it's copied in as checkpoint.pt."""
+    it's copied in as checkpoint.pt. checkpoint_dir: an existing directory (peft's own
+    save_pretrained output - adapter_config.json + adapter_model.safetensors, not one file);
+    copied in as a checkpoint/ subdirectory, replacing whatever was there before. A run only
+    ever uses one of the two - gen-lora runs use checkpoint_dir, every other kind uses
+    checkpoint_path."""
     d = run_dir(run_id)
     d.mkdir(parents=True, exist_ok=True)
 
@@ -61,6 +65,11 @@ def save_run(run_id, *, meta, arch=None, train=None, tokenizer_ref=None, checkpo
         _write_json(d / "tokenizer.json", tokenizer_ref)
     if checkpoint_path is not None:
         shutil.copyfile(checkpoint_path, d / "checkpoint.pt")
+    if checkpoint_dir is not None:
+        dest = d / "checkpoint"
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(checkpoint_dir, dest)
     return d
 
 
@@ -74,7 +83,7 @@ def append_metric(run_id, record):
 
 def load_run(run_id):
     """Returns the run's metadata/config files bundled into one dict, plus the checkpoint
-    path (not its contents — Phase 3+'s model-loading code decides how to load that)."""
+    path/dir (not its contents — Phase 3+'s model-loading code decides how to load that)."""
     d = run_dir(run_id)
     if not (d / "meta.json").exists():
         return None
@@ -84,6 +93,7 @@ def load_run(run_id):
         "train": _read_json(d / "train.json"),
         "tokenizer": _read_json(d / "tokenizer.json"),
         "checkpoint_path": d / "checkpoint.pt" if (d / "checkpoint.pt").exists() else None,
+        "checkpoint_dir": d / "checkpoint" if (d / "checkpoint").exists() else None,
     }
 
 
@@ -106,3 +116,49 @@ def list_runs(kind=None, purpose=None):
 def latest_run(kind=None, purpose=None):
     runs = list_runs(kind=kind, purpose=purpose)
     return runs[-1]["run_id"] if runs else None
+
+
+# ---------- resumable pause/resume snapshots ----------
+#
+# A separate concern from the final checkpoint.pt/checkpoint/ above: these are periodic,
+# full-fidelity snapshots (model + optimizer + scheduler/scaler + RNG state + step) taken while
+# a run is still in progress, so a "paused" run can continue from exactly where it left off
+# rather than just from its weights. Pure filesystem helpers only - no torch import here either;
+# train.py/lora_train.py decide what actually goes inside each step-N/ directory.
+
+
+def resume_dir(run_id):
+    return run_dir(run_id) / "resume"
+
+
+def resume_step_dir(run_id, step):
+    return resume_dir(run_id) / f"step-{step}"
+
+
+def list_resume_steps(run_id):
+    d = resume_dir(run_id)
+    if not d.exists():
+        return []
+    steps = []
+    for p in d.iterdir():
+        if p.is_dir() and p.name.startswith("step-"):
+            try:
+                steps.append(int(p.name[len("step-"):]))
+            except ValueError:
+                continue
+    return sorted(steps)
+
+
+def latest_resume_step(run_id):
+    steps = list_resume_steps(run_id)
+    return steps[-1] if steps else None
+
+
+def prune_resume_checkpoints(run_id, keep_last):
+    """Deletes every resume snapshot except the keep_last most recent (by step). keep_last=0
+    deletes all of them - used once a run reaches a terminal, non-resumable status
+    (completed/stopped), since no snapshot will ever be resumed from again."""
+    steps = list_resume_steps(run_id)
+    doomed = steps if keep_last <= 0 else steps[:-keep_last]
+    for step in doomed:
+        shutil.rmtree(resume_step_dir(run_id, step), ignore_errors=True)

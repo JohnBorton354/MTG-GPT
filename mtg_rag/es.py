@@ -49,6 +49,22 @@ CARDS_MAPPING = {
         "banned_formats": {"type": "keyword"},
         "rulings": {"type": "text", "analyzer": "english"},
         "scryfall_uri": {"type": "keyword", "index": False},
+        # Derived from type_line (see ingest_cards._type_parts) and Scryfall's own
+        # set/rarity/released_at fields - all for faceted browsing in the Data tab's Cards
+        # sub-tab, not used by retrieve.py's search. oracle_cards bulk data gives one
+        # representative printing per card, so set/rarity reflect only that printing.
+        "card_supertypes": {"type": "keyword"},
+        "card_types": {"type": "keyword"},
+        "card_subtypes": {"type": "keyword"},
+        "set": {"type": "keyword"},
+        "set_name": {"type": "keyword"},
+        "rarity": {"type": "keyword"},
+        "released_at": {"type": "keyword"},
+        # Hotlinked to Scryfall's CDN, never downloaded/hosted ourselves - index: False since
+        # these are opaque reference URLs, not something to search on (same treatment as
+        # scryfall_uri above).
+        "image_small": {"type": "keyword", "index": False},
+        "image_normal": {"type": "keyword", "index": False},
         "vector": VECTOR,
     }
 }

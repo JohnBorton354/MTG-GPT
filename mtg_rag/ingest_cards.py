@@ -53,6 +53,44 @@ def _faces(card, field):
     return " // ".join(f.get(field, "") for f in card.get("card_faces", []) if f.get(field))
 
 
+def _image_uris(card):
+    """Small + normal display image URLs, hotlinked to Scryfall's own CDN - we never download/
+    host the image bytes ourselves (35k+ cards' worth of images is a lot of storage/bandwidth
+    for no benefit over just linking Scryfall's already-fast, already-correctly-licensed URLs).
+    Multi-face cards (split/transform/MDFC) carry image_uris per face instead of at the card's
+    top level; this takes the FRONT face's, matching front_name's same "first face is the
+    display identity" convention."""
+    uris = card.get("image_uris") or (card.get("card_faces") or [{}])[0].get("image_uris") or {}
+    return uris.get("small"), uris.get("normal")
+
+
+# The complete, fixed set of Magic supertypes - everything else before the em dash in a
+# type_line is a real card type (Creature, Instant, ...), not a supertype.
+SUPERTYPES = {"Legendary", "Basic", "Snow", "World", "Ongoing", "Elite", "Host"}
+
+
+def _type_parts(card):
+    """Supertypes (e.g. "Legendary"), types (e.g. "Creature"), and subtypes (e.g. "Human",
+    "Wizard") - three separate facets rather than one conflated "types" list, so a filter for
+    "Creature" doesn't also match every Legendary permanent. Deduped and order-preserving,
+    pooled across every face of a split/transform/MDFC card. Pooling from card_faces directly
+    (not from the already-"//"-joined type_line _faces() builds for display) so a card's
+    back-face subtypes stay filterable and the em-dash split below never runs on a
+    multi-face-joined string."""
+    lines = [f.get("type_line", "") for f in card.get("card_faces", [])] or [card.get("type_line", "")]
+    supertypes, types, subtypes = [], [], []
+    for line in lines:
+        left, _, right = line.partition(" — ")
+        for t in left.split():
+            bucket = supertypes if t in SUPERTYPES else types
+            if t not in bucket:
+                bucket.append(t)
+        for t in right.split():
+            if t not in subtypes:
+                subtypes.append(t)
+    return supertypes, types, subtypes
+
+
 def to_doc(card, rulings):
     legal = card.get("legalities", {})
     oracle = card.get("oracle_text")
@@ -61,6 +99,8 @@ def to_doc(card, rulings):
             f"{f.get('name')}: {f.get('type_line', '')}\n{f.get('oracle_text', '')}"
             for f in card.get("card_faces", [])
         )
+    card_supertypes, card_types, card_subtypes = _type_parts(card)
+    image_small, image_normal = _image_uris(card)
     return {
         "oracle_id": card.get("oracle_id"),
         "name": card["name"],
@@ -78,6 +118,15 @@ def to_doc(card, rulings):
         "banned_formats": [f for f, s in legal.items() if s == "banned"],
         "rulings": rulings.get(card.get("oracle_id"), []),
         "scryfall_uri": card.get("scryfall_uri"),
+        "card_supertypes": card_supertypes,
+        "card_types": card_types,
+        "card_subtypes": card_subtypes,
+        "set": card.get("set"),
+        "set_name": card.get("set_name"),
+        "rarity": card.get("rarity"),
+        "released_at": card.get("released_at"),
+        "image_small": image_small,
+        "image_normal": image_normal,
     }
 
 

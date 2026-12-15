@@ -30,7 +30,7 @@ import torch
 from elasticsearch import helpers
 
 from . import cardnames, registry
-from .config import CARDS_INDEX, RULES_INDEX, RUNS_DIR
+from .config import CARDS_INDEX, RULES_INDEX, RUNS_DIR, SCRATCH_CHECKPOINT_EVERY, SCRATCH_KEEP_LAST
 from .es import client
 from .models.gpt import GPT, GPTConfig, PreNormResidual
 from .tokenizer import CharTokenizer
@@ -326,6 +326,38 @@ def capture_layer_stats(model, val_data, cfg, eval_iters=None):
     return [s / eval_iters for s in sums]
 
 
+# ---------- pause/resume snapshots ----------
+#
+# A resumable snapshot is a strictly bigger save than the final checkpoint.pt: it needs the
+# optimizer's own state (Adam's per-parameter moment estimates - resuming without them would
+# restart those estimates from zero, a real discontinuity in the effective step size right
+# after resuming) and the RNG state (so get_batch's random crops continue a single unbroken
+# random sequence rather than silently reseeding). registry.py only hands back paths - the
+# actual torch.save/torch.load of this blob happens here, same boundary run_pretrain's own
+# checkpoint.pt save already respects.
+
+
+def save_resume_checkpoint(run_id, step, model, opt, scaler, keep_last):
+    d = registry.resume_step_dir(run_id, step)
+    d.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "step": step,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        },
+        d / "snapshot.pt",
+    )
+    registry.prune_resume_checkpoints(run_id, keep_last)
+
+
+def load_resume_checkpoint(run_id, step):
+    return torch.load(registry.resume_step_dir(run_id, step) / "snapshot.pt", map_location="cpu")
+
+
 # ---------- the training loop ----------
 
 
@@ -356,7 +388,11 @@ class TrainConfig:
             self.dtype = pick_dtype(self.device)
 
 
-def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_stop=None, tokenizer=None):
+def train(
+    model, train_data, val_data, cfg, run_id=None, log_every=10, should_stop=None, tokenizer=None,
+    *, should_pause=None, checkpoint_every=None, keep_last_checkpoints=None, start_step=0,
+    opt=None, scaler=None,
+):
     """run_id, if given, is a registry.py run id: step/loss metrics get appended to it live via
     registry.append_metric as training progresses (so a UI could tail the run's metrics.jsonl
     mid-training), independent of the final checkpoint save that happens after this returns.
@@ -366,27 +402,50 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
     when training runs on a background thread per request - see train_service.py); returning True
     ends the loop early at a clean step boundary rather than mid-backward-pass. This is cooperative
     cancellation, not a thread kill - the loop has to actually check in for it to take effect.
+    should_pause works the same way, checked at the same step boundary, but additionally writes a
+    full resumable snapshot (model/optimizer/scaler/RNG state) before breaking - see
+    save_resume_checkpoint. The caller (run_pretrain) tells the two apart afterward by re-checking
+    whichever callable is still true, the same pattern it already uses for should_stop alone.
+
+    checkpoint_every/keep_last_checkpoints default to config.SCRATCH_CHECKPOINT_EVERY/
+    SCRATCH_KEEP_LAST when omitted - every run gets periodic resumable snapshots unless a caller
+    opts out with checkpoint_every=0.
+
+    start_step/opt/scaler are resume_pretrain's hook into an otherwise-identical loop: a resumed
+    run passes the step to continue from and the already-reloaded optimizer/scaler (with their
+    state restored) instead of letting this function build fresh ones, so training picks up
+    exactly where it left off rather than restarting Adam's moment estimates and the loss-scale
+    factor from scratch.
 
     tokenizer, if given (and run_id is also given), generates and logs a short text sample at the
     same eval_interval cadence as the val-loss check below - see generate_sample's docstring.
     """
+    checkpoint_every = SCRATCH_CHECKPOINT_EVERY if checkpoint_every is None else checkpoint_every
+    keep_last_checkpoints = SCRATCH_KEEP_LAST if keep_last_checkpoints is None else keep_last_checkpoints
+
     model.to(cfg.device)
-    opt = configure_optimizer(model, cfg.weight_decay, cfg.lr)
-    # GradScaler multiplies the loss up by a large factor before backward() so that gradients
-    # which would otherwise underflow to exactly zero in float16's narrow exponent range don't,
-    # then unscales them back down before the optimizer actually applies them; it also watches
-    # for inf/nan in the gradients (a sign the current scale factor is too aggressive for this
-    # step) and *skips* that optimizer step while shrinking the scale for next time, rather than
-    # applying a corrupted update to the weights. enabled=False (the bfloat16/CPU case here)
-    # makes every method below a documented no-op that passes its argument straight through -
-    # which is exactly why the loop can call scaler.scale/unscale_/step/update unconditionally
-    # regardless of dtype, with no separate code path needed for the "no scaler" case.
-    scaler = torch.amp.GradScaler(cfg.device.type, enabled=(cfg.dtype == torch.float16))
+    if opt is None:
+        opt = configure_optimizer(model, cfg.weight_decay, cfg.lr)
+    if scaler is None:
+        # GradScaler multiplies the loss up by a large factor before backward() so that gradients
+        # which would otherwise underflow to exactly zero in float16's narrow exponent range don't,
+        # then unscales them back down before the optimizer actually applies them; it also watches
+        # for inf/nan in the gradients (a sign the current scale factor is too aggressive for this
+        # step) and *skips* that optimizer step while shrinking the scale for next time, rather than
+        # applying a corrupted update to the weights. enabled=False (the bfloat16/CPU case here)
+        # makes every method below a documented no-op that passes its argument straight through -
+        # which is exactly why the loop can call scaler.scale/unscale_/step/update unconditionally
+        # regardless of dtype, with no separate code path needed for the "no scaler" case.
+        scaler = torch.amp.GradScaler(cfg.device.type, enabled=(cfg.dtype == torch.float16))
 
     model.train()
     t0 = time.time()
-    for step in range(cfg.max_steps):
+    for step in range(start_step, cfg.max_steps):
         if should_stop is not None and should_stop():
+            break
+        if should_pause is not None and should_pause():
+            if run_id:
+                save_resume_checkpoint(run_id, step, model, opt, scaler, keep_last_checkpoints)
             break
         lr = lr_at_step(
             step, max_lr=cfg.lr, warmup_steps=cfg.warmup_steps,
@@ -455,6 +514,14 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
                 layer_stats = capture_layer_stats(model, val_data, cfg)
                 registry.append_metric(run_id, {"step": step, "layer_stats": layer_stats})
 
+        # A snapshot saved here stores step+1, not step: this step has *just* finished, so the
+        # next step to resume from is one past it - the opposite convention from the should_pause
+        # branch above, which saves `step` directly since that step hasn't run yet. Both branches
+        # agree on what the stored number actually means: "the next step resume_pretrain should
+        # execute."
+        if run_id and checkpoint_every and (step + 1) % checkpoint_every == 0:
+            save_resume_checkpoint(run_id, step + 1, model, opt, scaler, keep_last_checkpoints)
+
     return model
 
 
@@ -463,8 +530,9 @@ def train(model, train_data, val_data, cfg, run_id=None, log_every=10, should_st
 
 def run_pretrain(
     layers, n_embd, block_size, source="both", max_steps=200, device="auto", purpose=None,
-    sample_size=None, val_split=0.1, run_id=None, should_stop=None, tier=None,
+    sample_size=None, val_split=0.1, run_id=None, should_stop=None, should_pause=None, tier=None,
     lr=None, warmup_steps=None, weight_decay=None, grad_clip=None,
+    checkpoint_every=None, keep_last_checkpoints=None,
 ):
     """End to end: pull the corpus from Elasticsearch, tokenize it, build a model from the given
     architecture, train it, and save a run to the registry. Returns the run_id.
@@ -482,6 +550,19 @@ def run_pretrain(
     this function ever returns; otherwise one is minted here and the run is only visible once
     finished. The initial registry.save_run below happens before the (potentially slow) corpus
     pull and training loop specifically so that early visibility holds true.
+
+    arch/train/tokenizer_ref are written to the registry a second time right after the model is
+    built - not just at the very end as before - so a run paused partway through already has
+    everything resume_pretrain needs on disk; train_json also now records sample_size/source,
+    which the original end-of-run write never did, since resuming needs them to rebuild an
+    equivalent corpus split (re-pulling from ES isn't guaranteed byte-identical if the index
+    changed in between - accepted, not solved with a corpus snapshot cache, for a local
+    single-user dev tool).
+
+    should_pause works like should_stop (see train()'s docstring) but lands the run in a new
+    "paused" status that skips the final checkpoint.pt write entirely - the periodic/pause-time
+    resume snapshot is authoritative until resume_pretrain finishes the job and this function's
+    normal "completed" path runs for real.
 
     lr/warmup_steps/weight_decay/grad_clip: optional overrides for TrainConfig's own defaults
     (3e-4, 20, 0.1, 1.0) - None (the default here) means "use whatever TrainConfig already
@@ -519,31 +600,132 @@ def run_pretrain(
             block_size=gcfg.block_size, max_steps=max_steps, device=pick_device(device),
             **{k: v for k, v in overrides.items() if v is not None},
         )
-        train(model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop, tokenizer=tokenizer)
-        final_status = "stopped" if (should_stop and should_stop()) else "completed"
+        train_json = {
+            "max_steps": max_steps, "lr": cfg.lr, "batch_size": cfg.batch_size, "val_split": val_split,
+            "warmup_steps": cfg.warmup_steps, "weight_decay": cfg.weight_decay, "grad_clip": cfg.grad_clip,
+            "grad_accum_steps": cfg.grad_accum_steps, "sample_size": sample_size, "source": source,
+        }
+        tokenizer_ref = {"path": str(_shared_tokenizer_path()), "vocab_size": tokenizer.vocab_size}
+        registry.save_run(run_id, meta=meta, arch=vars(gcfg), train=train_json, tokenizer_ref=tokenizer_ref)
 
-        # torch.save pickles the model's state_dict (an OrderedDict of {parameter_name: tensor}) -
-        # weights only, not the Python class/code, which is why loading it back later needs a
-        # GPTConfig matching this run's arch.json to first construct an identical GPT, then
-        # model.load_state_dict(torch.load(...)) to pour these tensors into it.
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-            tmp_path = Path(f.name)
-        torch.save(model.state_dict(), tmp_path)
-        try:
-            registry.save_run(
-                run_id,
-                meta={**meta, "status": final_status, "device": str(cfg.device)},
-                arch=vars(gcfg),
-                train={
-                    "max_steps": max_steps, "lr": cfg.lr, "batch_size": cfg.batch_size, "val_split": val_split,
-                    "warmup_steps": cfg.warmup_steps, "weight_decay": cfg.weight_decay, "grad_clip": cfg.grad_clip,
-                    "grad_accum_steps": cfg.grad_accum_steps,
-                },
-                tokenizer_ref={"path": str(_shared_tokenizer_path()), "vocab_size": tokenizer.vocab_size},
-                checkpoint_path=tmp_path,
-            )
-        finally:
-            tmp_path.unlink()
+        train(
+            model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop,
+            should_pause=should_pause, tokenizer=tokenizer,
+            checkpoint_every=checkpoint_every, keep_last_checkpoints=keep_last_checkpoints,
+        )
+        if should_pause and should_pause():
+            final_status = "paused"
+        elif should_stop and should_stop():
+            final_status = "stopped"
+        else:
+            final_status = "completed"
+
+        if final_status == "paused":
+            registry.save_run(run_id, meta={**meta, "status": "paused", "device": str(cfg.device)})
+        else:
+            # torch.save pickles the model's state_dict (an OrderedDict of {parameter_name: tensor}) -
+            # weights only, not the Python class/code, which is why loading it back later needs a
+            # GPTConfig matching this run's arch.json to first construct an identical GPT, then
+            # model.load_state_dict(torch.load(...)) to pour these tensors into it.
+            with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+                tmp_path = Path(f.name)
+            torch.save(model.state_dict(), tmp_path)
+            try:
+                registry.save_run(
+                    run_id,
+                    meta={**meta, "status": final_status, "device": str(cfg.device)},
+                    arch=vars(gcfg), train=train_json, tokenizer_ref=tokenizer_ref,
+                    checkpoint_path=tmp_path,
+                )
+            finally:
+                tmp_path.unlink()
+            # Neither a completed nor a stopped run is ever resumed from again (only a "running"
+            # run can be paused in the first place) - free the now-unneeded resume snapshots.
+            registry.prune_resume_checkpoints(run_id, keep_last=0)
+    except Exception as exc:
+        registry.save_run(run_id, meta={**meta, "status": "error", "error": str(exc)})
+        raise
+    return run_id
+
+
+def resume_pretrain(run_id, max_steps=None, device=None, should_stop=None, should_pause=None, checkpoint_every=None, keep_last_checkpoints=None):
+    """Continues a "paused" run from its latest resume snapshot, in the same run directory (so
+    metrics.jsonl keeps appending rather than restarting). Rebuilds the corpus from ES using the
+    exact source/sample_size recorded in train.json by run_pretrain above - see that function's
+    docstring for why this isn't guaranteed byte-identical to the original pull, an accepted gap.
+    max_steps/device, if given, override the run's originally recorded values (e.g. to extend a
+    run past what it was first started with); should_stop/should_pause/checkpoint_every/
+    keep_last_checkpoints are passed straight through to train(), same as run_pretrain."""
+    run = registry.load_run(run_id)
+    if run is None:
+        raise ValueError(f"no run found: {run_id!r}")
+    meta = run["meta"]
+    if meta.get("status") != "paused":
+        raise ValueError(f"run {run_id!r} has status {meta.get('status')!r}, not 'paused'")
+    if run["arch"] is None or run["train"] is None or run["tokenizer"] is None:
+        raise ValueError(f"run {run_id!r} is missing arch.json/train.json/tokenizer.json needed to resume")
+
+    resume_step = registry.latest_resume_step(run_id)
+    if resume_step is None:
+        raise ValueError(f"run {run_id!r} has no resume snapshot to continue from")
+    snapshot = load_resume_checkpoint(run_id, resume_step)
+
+    train_cfg_saved = run["train"]
+    tokenizer = CharTokenizer.load(Path(run["tokenizer"]["path"]))
+    gcfg = GPTConfig(**run["arch"])
+    model = GPT(gcfg)
+    model.load_state_dict(snapshot["model_state_dict"])
+
+    cfg = TrainConfig(
+        block_size=gcfg.block_size,
+        max_steps=max_steps if max_steps is not None else train_cfg_saved["max_steps"],
+        device=pick_device(device or meta.get("device", "auto")),
+        batch_size=train_cfg_saved["batch_size"], lr=train_cfg_saved["lr"],
+        warmup_steps=train_cfg_saved["warmup_steps"], weight_decay=train_cfg_saved["weight_decay"],
+        grad_clip=train_cfg_saved["grad_clip"], grad_accum_steps=train_cfg_saved.get("grad_accum_steps", 1),
+    )
+    model.to(cfg.device)
+
+    opt = configure_optimizer(model, cfg.weight_decay, cfg.lr)
+    opt.load_state_dict(snapshot["optimizer_state_dict"])
+    scaler = torch.amp.GradScaler(cfg.device.type, enabled=(cfg.dtype == torch.float16))
+    scaler.load_state_dict(snapshot["scaler_state_dict"])
+    torch.set_rng_state(snapshot["rng_state"])
+    if snapshot.get("cuda_rng_state") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(snapshot["cuda_rng_state"])
+
+    meta = {**meta, "status": "running"}
+    registry.save_run(run_id, meta=meta)
+
+    try:
+        text = build_corpus(source=train_cfg_saved.get("source", "both"), sample_size=train_cfg_saved.get("sample_size"))
+        ids = torch.tensor(tokenizer.encode(text), dtype=torch.long)
+        split = int((1 - train_cfg_saved["val_split"]) * len(ids))
+        train_ids, val_ids = ids[:split], ids[split:]
+
+        train(
+            model, train_ids, val_ids, cfg, run_id=run_id, should_stop=should_stop,
+            should_pause=should_pause, tokenizer=tokenizer, start_step=resume_step,
+            opt=opt, scaler=scaler, checkpoint_every=checkpoint_every, keep_last_checkpoints=keep_last_checkpoints,
+        )
+        if should_pause and should_pause():
+            final_status = "paused"
+        elif should_stop and should_stop():
+            final_status = "stopped"
+        else:
+            final_status = "completed"
+
+        if final_status == "paused":
+            registry.save_run(run_id, meta={**meta, "status": "paused"})
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+                tmp_path = Path(f.name)
+            torch.save(model.state_dict(), tmp_path)
+            try:
+                registry.save_run(run_id, meta={**meta, "status": final_status}, checkpoint_path=tmp_path)
+            finally:
+                tmp_path.unlink()
+            registry.prune_resume_checkpoints(run_id, keep_last=0)
     except Exception as exc:
         registry.save_run(run_id, meta={**meta, "status": "error", "error": str(exc)})
         raise
